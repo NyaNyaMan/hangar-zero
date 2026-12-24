@@ -205,21 +205,6 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleUpdateYtDlp = async () => {
-    setRuntimeError(null);
-    setRuntimeNotice(null);
-    setRuntimeBusy("yt-dlp-update");
-    try {
-      const task = await api.updateYtDlp();
-      upsertTask(task);
-      setActiveTab("tasks");
-    } catch (err) {
-      setRuntimeError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRuntimeBusy(null);
-    }
-  };
-
   return (
     <div className="flex flex-col gap-5">
       <header className="flex flex-col gap-1">
@@ -337,18 +322,6 @@ export const SettingsPage: React.FC = () => {
                       {rt.installed ? "多源更新" : "一键安装"}
                     </Button>
 
-                    {rt.installed && rt.supports_self_update && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={runtimeBusy === "yt-dlp-update"}
-                        onClick={() => void handleUpdateYtDlp()}
-                      >
-                        <RefreshCw size={13} strokeWidth={1.5} />
-                        更新 (-U)
-                      </Button>
-                    )}
-
                     <Button
                       variant="secondary"
                       size="sm"
@@ -395,7 +368,7 @@ export const SettingsPage: React.FC = () => {
             网络代理、索引源与并发
           </h2>
           <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
-            拉取索引、多源下载模块/运行时、执行 yt-dlp -U 及运行业务模块时自动应用。
+            拉取索引、多源下载模块/运行时及运行业务模块时自动应用。
           </p>
         </div>
 

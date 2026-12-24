@@ -682,8 +682,8 @@ where
             .is_some_and(|cr| cr.trim().to_ascii_lowercase().starts_with(&expected_prefix));
         if !range_ok {
             return Err(StreamFailure::fatal(AppError::Network(format!(
-                "HTTP 206 Content-Range 不匹配（期望前缀 '{expected_prefix}'，实际 {:?}）| Content-Length: {} | 已下载 {} 字节",
-                content_range,
+                "HTTP 206 Content-Range 不匹配（期望前缀 '{expected_prefix}'，实际 {}）| Content-Length: {} | 已下载 {} 字节",
+                content_range.as_deref().unwrap_or("无"),
                 format_opt_u64(content_length),
                 *downloaded
             ))));
@@ -704,9 +704,9 @@ where
         0
     } else if sent_range {
         return Err(StreamFailure::fatal(AppError::Network(format!(
-            "HTTP {status_code} 续传响应异常 | Content-Length: {} | Content-Range: {:?} | 已下载 {} 字节",
+            "HTTP {status_code} 续传响应异常 | Content-Length: {} | Content-Range: {} | 已下载 {} 字节",
             format_opt_u64(content_length),
-            content_range,
+            content_range.as_deref().unwrap_or("无"),
             *downloaded
         ))));
     } else {

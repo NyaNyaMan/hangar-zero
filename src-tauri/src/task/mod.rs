@@ -129,6 +129,7 @@ impl TaskManager {
         Ok(record)
     }
 
+    #[allow(dead_code)]
     pub async fn submit_command_task(
         &self,
         app: AppHandle,
@@ -1114,12 +1115,15 @@ impl TaskManager {
                 ProcessOutcome::Exited { code } => {
                     rec.status = TaskStatus::Failed;
                     rec.stage = "failed".to_string();
+                    let code_str = code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
                     let err_text = recorded_err.unwrap_or_else(|| {
-                        format!("子进程异常退出（exit code: {:?}）", code)
+                        format!("子进程异常退出（exit code: {code_str}）")
                     });
                     rec.message = err_text.clone();
                     rec.error = Some(err_text.clone());
-                    (format!("process exited with code {:?}: {err_text}", code), false)
+                    (format!("process exited with code {code_str}: {err_text}"), false)
                 }
             };
 

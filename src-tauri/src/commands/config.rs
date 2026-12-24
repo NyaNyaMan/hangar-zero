@@ -7,9 +7,8 @@ use crate::config::{self, AppConfig};
 use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
 use crate::registry::{self, RegistryProbeResult};
-use crate::runtime::{self, find_runtime_spec, RuntimeSource, RuntimeStatus};
+use crate::runtime::{self, find_runtime_spec, RuntimeStatus};
 use crate::task::model::TaskRecord;
-use crate::task::runner::ProcessSpec;
 use crate::task::EVENT_RUNTIMES_CHANGED;
 use crate::AppState;
 
@@ -170,40 +169,5 @@ pub async fn import_local_runtime(
 
 #[tauri::command]
 pub async fn update_yt_dlp(app: AppHandle, state: State<'_, AppState>) -> AppResult<TaskRecord> {
-    let spec_meta = find_runtime_spec("yt-dlp")
-        .ok_or_else(|| AppError::Internal("未找到 yt-dlp 运行时定义".to_string()))?;
-
-    let (manual_paths, proxy) = {
-        let cfg = state.config.read().await;
-        (cfg.runtime_paths.clone(), config::resolve_proxy_env(&cfg.proxy))
-    };
-
-    let (source, binary_path) =
-        runtime::resolve_runtime_location(&state.paths, &manual_paths, spec_meta);
-    if source == RuntimeSource::Missing {
-        return Err(AppError::InvalidParams(
-            "未检测到已安装的 yt-dlp.exe，请先下载安装或手动绑定路径".to_string(),
-        ));
-    }
-
-    let proc_spec = ProcessSpec {
-        program: binary_path,
-        args: vec!["-U".to_string()],
-        proxy,
-        cwd: None,
-        extra_env: Vec::new(),
-        cleanup_files: Vec::new(),
-    };
-
-    state
-        .task_manager
-        .submit_command_task(
-            app,
-            "runtime:yt-dlp-update".to_string(),
-            "共享运行时更新".to_string(),
-            "yt-dlp 自身热更新 (-U)".to_string(),
-            proc_spec,
-            Some(EVENT_RUNTIMES_CHANGED),
-        )
-        .await
+    install_runtime(app, state, "yt-dlp".to_string()).await
 }

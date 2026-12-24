@@ -62,7 +62,7 @@ pub const SHARED_RUNTIMES: &[RuntimeSpec] = &[
         description: "在线视频与媒体元数据探测及下载核心",
         version_arg: "--version",
         optional: false,
-        supports_self_update: true,
+        supports_self_update: false,
     },
     RuntimeSpec {
         id: "deno",
