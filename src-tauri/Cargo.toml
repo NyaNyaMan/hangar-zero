@@ -1,6 +1,6 @@
 [package]
 name = "hangar-zero"
-version = "0.1.0"
+version = "0.1.1"
 description = "Minimal modular local desktop toolbox"
 edition = "2021"
 
