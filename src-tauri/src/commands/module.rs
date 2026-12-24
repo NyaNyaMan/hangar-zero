@@ -69,13 +69,16 @@ pub async fn install_module_from_registry(
         )));
     }
 
+    let effective_prefixes =
+        registry::effective_github_prefixes(&cfg, &reg.github_mirror_prefixes);
+
     state
         .task_manager
         .submit_module_install_task(
             app,
             paths,
             cfg.proxy,
-            cfg.github_mirror_prefix,
+            effective_prefixes,
             entry.id,
             entry.name,
             entry.version,

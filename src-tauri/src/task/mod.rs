@@ -12,8 +12,8 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, watch, Mutex, RwLock, Semaphore};
 
 use crate::archive::{extract_and_install_module, install_runtime_artifact};
-use crate::config::{ProxyConfig, ResolvedProxy};
-use crate::downloader::{download_and_verify, expand_mirrors_with_github_prefix, DownloadEvent};
+use crate::config::{resolve_proxy_env, ProxyConfig, ResolvedProxy};
+use crate::downloader::{download_and_verify, expand_mirrors_with_prefixes, DownloadEvent};
 use crate::error::{AppError, AppResult};
 use crate::mock_worker::MOCK_WORKER_FLAG;
 use crate::module::{self, validate_relative_entry_command, ModuleManifest, BUILTIN_MOCK_MODULE_ID};
@@ -167,15 +167,15 @@ impl TaskManager {
         app: AppHandle,
         paths: AppPaths,
         proxy: ProxyConfig,
-        github_mirror_prefix: Option<String>,
+        github_mirror_prefixes: Vec<String>,
         module_id: String,
         module_name: String,
         version: String,
         mirrors: Vec<String>,
         expected_sha256: String,
     ) -> AppResult<TaskRecord> {
-        let expanded_mirrors =
-            expand_mirrors_with_github_prefix(&mirrors, github_mirror_prefix.as_deref());
+        let expanded_mirrors = expand_mirrors_with_prefixes(&mirrors, &github_mirror_prefixes);
+        let proxy_summary = resolve_proxy_env(&proxy).summary;
         let task_id = format!("task-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let title = format!("安装模块 {module_name} v{version}");
         let record = self
@@ -187,7 +187,7 @@ impl TaskManager {
                 title,
                 json!({ "module_id": module_id, "version": version, "mirrors": expanded_mirrors }),
                 format!(
-                    "queued install {module_id} v{version} ({} mirror(s))",
+                    "queued install {module_id} v{version} ({} mirror(s), proxy: {proxy_summary})",
                     expanded_mirrors.len()
                 ),
             )
@@ -217,15 +217,15 @@ impl TaskManager {
         app: AppHandle,
         paths: AppPaths,
         proxy: ProxyConfig,
-        github_mirror_prefix: Option<String>,
+        github_mirror_prefixes: Vec<String>,
         runtime_id: String,
         runtime_name: String,
         primary_binary: String,
         version: String,
         pkg: RegistryRuntimePackage,
     ) -> AppResult<TaskRecord> {
-        let expanded_mirrors =
-            expand_mirrors_with_github_prefix(&pkg.mirrors, github_mirror_prefix.as_deref());
+        let expanded_mirrors = expand_mirrors_with_prefixes(&pkg.mirrors, &github_mirror_prefixes);
+        let proxy_summary = resolve_proxy_env(&proxy).summary;
         let task_id = format!("task-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let title = format!("下载便携运行时 {runtime_name} v{version}");
         let record = self
@@ -237,7 +237,7 @@ impl TaskManager {
                 title,
                 json!({ "runtime_id": runtime_id, "version": version, "mirrors": expanded_mirrors }),
                 format!(
-                    "queued portable runtime {runtime_id} v{version} ({} mirror(s))",
+                    "queued portable runtime {runtime_id} v{version} ({} mirror(s), proxy: {proxy_summary})",
                     expanded_mirrors.len()
                 ),
             )

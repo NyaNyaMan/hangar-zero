@@ -12,9 +12,9 @@ use crate::archive::{create_demo_tgz, RuntimeArchiveType};
 use crate::config::{AppConfig, RegistryMode};
 use crate::constants::{
     official_registry_sources, OfficialRegistrySource, OfficialSourceKind,
-    REGISTRY_SOURCE_TIMEOUT_SECS,
+    DEFAULT_GITHUB_MIRROR_PREFIXES, REGISTRY_SOURCE_TIMEOUT_SECS,
 };
-use crate::downloader::{build_http_client, url_to_local_path};
+use crate::downloader::{build_http_client, format_reqwest_error, url_to_local_path};
 use crate::error::{AppError, AppResult};
 use crate::module::{list_installed_modules, NetworkScope};
 use crate::paths::AppPaths;
@@ -78,6 +78,8 @@ pub struct RegistryIndex {
     pub schema_version: u32,
     pub updated_at: String,
     #[serde(default)]
+    pub github_mirror_prefixes: Vec<String>,
+    #[serde(default)]
     pub runtimes: HashMap<String, RegistryRuntime>,
     #[serde(default)]
     pub modules: Vec<RegistryModule>,
@@ -118,7 +120,51 @@ pub struct RegistryResponse {
     pub active_source_name: String,
     pub fallback_used: bool,
     pub updated_at: String,
+    #[serde(default)]
+    pub github_mirror_prefixes: Vec<String>,
     pub modules: Vec<RegistryModuleView>,
+}
+
+/// Computes the ordered, deduplicated list of GitHub accelerator prefixes to apply
+/// when downloading GitHub Release assets.
+///
+/// - In `Custom` mode with a user-supplied `github_mirror_prefix`, that prefix takes priority,
+///   followed by `registry.json`'s `github_mirror_prefixes` and built-in defaults.
+/// - In `Official` mode (or when no manual prefix is configured), `registry.json`'s
+///   `github_mirror_prefixes` are tried first, followed by built-in defaults.
+pub fn effective_github_prefixes(config: &AppConfig, registry_prefixes: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let push_unique = |list: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized = if trimmed.ends_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/")
+        };
+        if !list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+        {
+            list.push(normalized);
+        }
+    };
+
+    if config.registry_mode == RegistryMode::Custom {
+        if let Some(manual) = config.github_mirror_prefix.as_deref() {
+            push_unique(&mut out, manual);
+        }
+    }
+
+    for prefix in registry_prefixes {
+        push_unique(&mut out, prefix);
+    }
+    for prefix in DEFAULT_GITHUB_MIRROR_PREFIXES {
+        push_unique(&mut out, prefix);
+    }
+    out
 }
 
 pub fn extract_registry_json_from_tgz_bytes(bytes: &[u8]) -> AppResult<String> {
@@ -162,6 +208,7 @@ pub fn extract_registry_json_from_tgz_bytes(bytes: &[u8]) -> AppResult<String> {
 
 async fn fetch_single_official_source(
     client: &reqwest::Client,
+    proxy: &crate::config::ProxyConfig,
     source: &OfficialRegistrySource,
 ) -> AppResult<RegistryIndex> {
     let timeout = Duration::from_secs(REGISTRY_SOURCE_TIMEOUT_SECS);
@@ -172,14 +219,14 @@ async fn fetch_single_official_source(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| AppError::Network(format!("{e}")))?;
+                .map_err(|e| AppError::Network(format_reqwest_error(&e, proxy)))?;
             if !resp.status().is_success() {
                 return Err(AppError::Network(format!("HTTP {}", resp.status().as_u16())));
             }
             let text = resp
                 .text()
                 .await
-                .map_err(|e| AppError::Network(format!("读取响应失败: {e}")))?;
+                .map_err(|e| AppError::Network(format!("读取响应失败: {}", format_reqwest_error(&e, proxy))))?;
             let index: RegistryIndex = serde_json::from_str(&text)?;
             Ok(index)
         }
@@ -189,7 +236,7 @@ async fn fetch_single_official_source(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| AppError::Network(format!("{e}")))?;
+                .map_err(|e| AppError::Network(format_reqwest_error(&e, proxy)))?;
             if !meta_resp.status().is_success() {
                 return Err(AppError::Network(format!(
                     "metadata HTTP {}",
@@ -199,7 +246,7 @@ async fn fetch_single_official_source(
             let meta_json: serde_json::Value = meta_resp
                 .json()
                 .await
-                .map_err(|e| AppError::Network(format!("解析 npm 元数据失败: {e}")))?;
+                .map_err(|e| AppError::Network(format!("解析 npm 元数据失败: {}", format_reqwest_error(&e, proxy))))?;
             let tarball_url = meta_json
                 .get("dist")
                 .and_then(|d| d.get("tarball"))
@@ -211,7 +258,7 @@ async fn fetch_single_official_source(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| AppError::Network(format!("下载索引包失败: {e}")))?;
+                .map_err(|e| AppError::Network(format!("下载索引包失败: {}", format_reqwest_error(&e, proxy))))?;
             if !tgz_resp.status().is_success() {
                 return Err(AppError::Network(format!(
                     "tarball HTTP {}",
@@ -221,7 +268,7 @@ async fn fetch_single_official_source(
             let tgz_bytes = tgz_resp
                 .bytes()
                 .await
-                .map_err(|e| AppError::Network(format!("读取索引包字节失败: {e}")))?;
+                .map_err(|e| AppError::Network(format!("读取索引包字节失败: {}", format_reqwest_error(&e, proxy))))?;
             let registry_json = extract_registry_json_from_tgz_bytes(&tgz_bytes)?;
             let index: RegistryIndex = serde_json::from_str(&registry_json)?;
             Ok(index)
@@ -241,7 +288,7 @@ async fn resolve_official_sources_list(
     let mut attempts = Vec::new();
     for src in sources {
         let start = Instant::now();
-        match fetch_single_official_source(&client, src).await {
+        match fetch_single_official_source(&client, &config.proxy, src).await {
             Ok(index) => {
                 let latency_ms = start.elapsed().as_millis() as u64;
                 attempts.push(format!("{}: ok ({} ms)", src.name, latency_ms));
@@ -301,7 +348,7 @@ pub async fn resolve_custom_index(
             .timeout(Duration::from_secs(REGISTRY_SOURCE_TIMEOUT_SECS))
             .send()
             .await
-            .map_err(|e| AppError::Network(format!("请求自定义索引失败: {e}")))?;
+            .map_err(|e| AppError::Network(format!("请求自定义索引失败: {}", format_reqwest_error(&e, &config.proxy))))?;
         if !resp.status().is_success() {
             return Err(AppError::Network(format!(
                 "自定义索引返回异常状态码 HTTP {}",
@@ -310,7 +357,7 @@ pub async fn resolve_custom_index(
         }
         resp.text()
             .await
-            .map_err(|e| AppError::Network(format!("读取自定义索引响应失败: {e}")))?
+            .map_err(|e| AppError::Network(format!("读取自定义索引响应失败: {}", format_reqwest_error(&e, &config.proxy))))?
     };
 
     let index: RegistryIndex = serde_json::from_str(&text)?;
@@ -383,6 +430,7 @@ pub fn build_local_mock_registry(paths: &AppPaths) -> AppResult<RegistryIndex> {
     Ok(RegistryIndex {
         schema_version: 1,
         updated_at: "2026-12-24T00:00:00Z".to_string(),
+        github_mirror_prefixes: Vec::new(),
         runtimes: HashMap::new(),
         modules: vec![
             RegistryModule {
@@ -432,7 +480,7 @@ pub fn build_local_mock_registry(paths: &AppPaths) -> AppResult<RegistryIndex> {
 pub async fn fetch_runtime_package(
     config: &AppConfig,
     runtime_id: &str,
-) -> AppResult<(String, RegistryRuntimePackage)> {
+) -> AppResult<(String, RegistryRuntimePackage, Vec<String>)> {
     let index = match config.registry_mode {
         RegistryMode::Official => match resolve_official_index(config).await {
             Ok((idx, _probe)) => idx,
@@ -463,7 +511,8 @@ pub async fn fetch_runtime_package(
         )));
     }
 
-    Ok((rt.version.clone(), pkg))
+    let prefixes = effective_github_prefixes(config, &index.github_mirror_prefixes);
+    Ok((rt.version.clone(), pkg, prefixes))
 }
 
 pub async fn fetch_registry(
@@ -590,6 +639,7 @@ pub async fn fetch_registry(
         active_source_name,
         fallback_used,
         updated_at: index.updated_at,
+        github_mirror_prefixes: index.github_mirror_prefixes,
         modules,
     };
 

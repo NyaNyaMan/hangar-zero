@@ -104,7 +104,8 @@ pub async fn install_runtime(
 
     let cfg = state.config.read().await.clone();
     let paths = state.paths.clone();
-    let (version, pkg) = registry::fetch_runtime_package(&cfg, &runtime_id).await?;
+    let (version, pkg, effective_prefixes) =
+        registry::fetch_runtime_package(&cfg, &runtime_id).await?;
 
     state
         .task_manager
@@ -112,7 +113,7 @@ pub async fn install_runtime(
             app,
             paths,
             cfg.proxy,
-            cfg.github_mirror_prefix,
+            effective_prefixes,
             spec.id.to_string(),
             spec.name.to_string(),
             spec.binary.to_string(),

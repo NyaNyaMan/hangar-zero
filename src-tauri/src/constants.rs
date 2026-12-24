@@ -20,6 +20,15 @@ pub const OFFICIAL_NPM_REGISTRY_PKG: &str = match option_env!("HZ_OFFICIAL_NPM_R
 
 pub const REGISTRY_SOURCE_TIMEOUT_SECS: u64 = 4;
 
+/// Built-in fallback GitHub Release accelerator prefixes used when the remote
+/// `registry.json` does not supply `github_mirror_prefixes` or all listed ones fail.
+pub const DEFAULT_GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+    "https://ghproxy.net/",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficialSourceKind {
     /// Fetches npm `.../latest` metadata, reads `dist.tarball`, downloads `.tgz`
