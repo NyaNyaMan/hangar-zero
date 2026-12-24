@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -73,35 +74,20 @@ fn atomic_replace_file(src_tmp: &Path, dst: &Path) -> AppResult<()> {
     }
 }
 
-fn match_target_binary_name(
-    rel_path: &Path,
-    primary_binary: &str,
-    binary_path_hint: Option<&str>,
-    extra_binaries: &[String],
-) -> Option<String> {
-    let normalized_rel = rel_path.to_string_lossy().replace('\\', "/");
-    let rel_lower = normalized_rel.trim_start_matches("./").to_ascii_lowercase();
-    let file_name = rel_path.file_name()?.to_string_lossy().to_string();
-    let file_lower = file_name.to_ascii_lowercase();
+fn normalize_archive_str(raw: &str) -> String {
+    raw.replace('\\', "/")
+}
 
-    if let Some(hint) = binary_path_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        let hint_lower = hint.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
-        if rel_lower == hint_lower {
-            return Some(primary_binary.to_string());
-        }
+fn format_exe_list(exes: &[String]) -> String {
+    if exes.is_empty() {
+        return "无".to_string();
     }
-
-    if file_lower == primary_binary.to_ascii_lowercase() {
-        return Some(primary_binary.to_string());
+    const LIMIT: usize = 15;
+    if exes.len() <= LIMIT {
+        exes.join(", ")
+    } else {
+        format!("{} ...（共 {} 个）", exes[..LIMIT].join(", "), exes.len())
     }
-
-    for extra in extra_binaries {
-        if file_lower == extra.to_ascii_lowercase() {
-            return Some(extra.clone());
-        }
-    }
-
-    None
 }
 
 /// Installs a portable runtime artifact (single `.exe`, `.zip`, or `.tgz`) into
@@ -116,71 +102,208 @@ pub fn install_runtime_artifact(
     extra_binaries: &[String],
     runtimes_dir: &Path,
 ) -> AppResult<Vec<PathBuf>> {
+    install_runtime_artifact_with_log(
+        artifact_path,
+        runtime_id,
+        primary_binary,
+        archive_type,
+        binary_path_hint,
+        extra_binaries,
+        runtimes_dir,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_runtime_artifact_with_log<F>(
+    artifact_path: &Path,
+    runtime_id: &str,
+    primary_binary: &str,
+    archive_type: Option<RuntimeArchiveType>,
+    binary_path_hint: Option<&str>,
+    extra_binaries: &[String],
+    runtimes_dir: &Path,
+    on_log: F,
+) -> AppResult<Vec<PathBuf>>
+where
+    F: Fn(String),
+{
     let resolved_type = match archive_type {
         Some(t) => t,
         None => detect_runtime_archive_type(artifact_path)?,
     };
 
+    let artifact_size = fs::metadata(artifact_path).map(|m| m.len()).unwrap_or(0);
     let target_dir = runtimes_dir.join(runtime_id);
     fs::create_dir_all(&target_dir)?;
 
+    let primary_lower = primary_binary.to_ascii_lowercase();
+    let hint_lower = binary_path_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            normalize_archive_str(s)
+                .trim_start_matches("./")
+                .to_ascii_lowercase()
+        });
+    let extra_lookup: HashMap<String, String> = extra_binaries
+        .iter()
+        .map(|e| (e.to_ascii_lowercase(), e.clone()))
+        .collect();
+
     let mut installed_paths: Vec<PathBuf> = Vec::new();
-    let mut found_primary = false;
 
     match resolved_type {
         RuntimeArchiveType::Exe => {
+            on_log(format!(
+                "安装单文件运行时 exe: {} ({artifact_size} 字节) -> {}",
+                artifact_path.display(),
+                target_dir.join(primary_binary).display()
+            ));
             let tmp_path = target_dir.join(format!("{primary_binary}.{}.tmp", uuid::Uuid::new_v4()));
-            fs::copy(artifact_path, &tmp_path)?;
+            let copied = fs::copy(artifact_path, &tmp_path)?;
             let final_path = target_dir.join(primary_binary);
             atomic_replace_file(&tmp_path, &final_path)?;
+            on_log(format!(
+                "已写入主程序: {} ({copied} 字节)",
+                final_path.display()
+            ));
             installed_paths.push(final_path);
-            found_primary = true;
         }
         RuntimeArchiveType::Zip => {
             let file = File::open(artifact_path)?;
             let mut archive = ZipArchive::new(file)
                 .map_err(|e| AppError::Archive(format!("打开运行时 .zip 失败: {e}")))?;
+            let entry_count = archive.len();
+            on_log(format!(
+                "开始解压 zip: {} ({artifact_size} 字节，共 {entry_count} 个条目)，期望主程序: {primary_binary}（提示路径: {}）",
+                artifact_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| artifact_path.display().to_string()),
+                binary_path_hint.unwrap_or("无")
+            ));
 
-            for i in 0..archive.len() {
-                let mut entry = archive
+            let mut exact_primary: Option<(usize, String)> = None;
+            let mut fallback_primary: Option<(usize, String)> = None;
+            let mut extra_matches: HashMap<String, (usize, String, String)> = HashMap::new();
+            let mut discovered_exes: Vec<String> = Vec::new();
+
+            // Pass 1: validate every entry path safely, prefer exact `binary_path` hint over filename fallback.
+            for i in 0..entry_count {
+                let entry = archive
                     .by_index(i)
-                    .map_err(|e| AppError::Archive(format!("读取运行时 .zip 条目失败: {e}")))?;
-                if entry.is_dir() {
+                    .map_err(|e| AppError::Archive(format!("读取运行时 .zip 条目 #{i} 失败: {e}")))?;
+                let raw_name = entry.name().to_string();
+                if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
                     continue;
                 }
-                let raw_name = entry.name().to_string();
-                let Some(rel_path) = sanitize_relative_path(Path::new(&raw_name), false)? else {
-                    continue;
-                };
-                let Some(out_name) = match_target_binary_name(
-                    &rel_path,
-                    primary_binary,
-                    binary_path_hint,
-                    extra_binaries,
-                ) else {
-                    continue;
+
+                let rel_path = match sanitize_relative_path(Path::new(&raw_name), false) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        on_log(format!("拒绝不安全 zip 条目 '{raw_name}': {err}"));
+                        return Err(err);
+                    }
                 };
 
-                let tmp_path = target_dir.join(format!("{out_name}.{}.tmp", uuid::Uuid::new_v4()));
-                {
-                    let mut out = File::create(&tmp_path)?;
-                    io::copy(&mut entry, &mut out)?;
+                let norm_rel = normalize_archive_str(&rel_path.to_string_lossy());
+                let rel_lower = norm_rel.trim_start_matches("./").to_ascii_lowercase();
+                let file_lower = rel_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+
+                if file_lower.ends_with(".exe") {
+                    discovered_exes.push(norm_rel.clone());
                 }
+
+                if let Some(ref hint) = hint_lower {
+                    if rel_lower == *hint && exact_primary.is_none() {
+                        exact_primary = Some((i, raw_name.clone()));
+                        continue;
+                    }
+                }
+                if file_lower == primary_lower && fallback_primary.is_none() {
+                    fallback_primary = Some((i, raw_name.clone()));
+                    continue;
+                }
+                if let Some(canonical_extra) = extra_lookup.get(&file_lower) {
+                    extra_matches
+                        .entry(file_lower)
+                        .or_insert_with(|| (i, raw_name.clone(), canonical_extra.clone()));
+                }
+            }
+
+            let chosen_primary = match (exact_primary, fallback_primary) {
+                (Some((idx, raw)), _) => Some((idx, raw, "精确路径")),
+                (None, Some((idx, raw))) => Some((idx, raw, "文件名兜底")),
+                (None, None) => None,
+            };
+
+            let Some((primary_idx, primary_raw, primary_mode)) = chosen_primary else {
+                let msg = format!(
+                    "未找到目标路径: hint={}, primary={primary_binary}; 压缩包内 .exe 条目: [{}]",
+                    binary_path_hint.unwrap_or("无"),
+                    format_exe_list(&discovered_exes)
+                );
+                on_log(msg.clone());
+                return Err(AppError::Archive(msg));
+            };
+
+            // Pass 2: extract selected primary binary and extras atomically.
+            let mut extract_plan: Vec<(usize, String, String, &'static str)> = vec![(
+                primary_idx,
+                primary_raw,
+                primary_binary.to_string(),
+                primary_mode,
+            )];
+            let mut extra_vec: Vec<_> = extra_matches.into_values().collect();
+            extra_vec.sort_by_key(|(idx, _, _)| *idx);
+            for (idx, raw, canonical_name) in extra_vec {
+                extract_plan.push((idx, raw, canonical_name, "附加文件"));
+            }
+
+            for (idx, raw_name, out_name, mode_label) in extract_plan {
+                let mut entry = archive
+                    .by_index(idx)
+                    .map_err(|e| AppError::Archive(format!("读取运行时 .zip 条目 '{raw_name}' 失败: {e}")))?;
+                let tmp_path = target_dir.join(format!("{out_name}.{}.tmp", uuid::Uuid::new_v4()));
+                let written = {
+                    let mut out = File::create(&tmp_path)?;
+                    io::copy(&mut entry, &mut out)?
+                };
                 let final_path = target_dir.join(&out_name);
                 atomic_replace_file(&tmp_path, &final_path)?;
-                if out_name.eq_ignore_ascii_case(primary_binary) {
-                    found_primary = true;
-                }
+                on_log(format!(
+                    "匹配到目标文件 [{mode_label}]: {raw_name} -> {} ({written} 字节)",
+                    final_path.display()
+                ));
                 installed_paths.push(final_path);
             }
         }
         RuntimeArchiveType::Tgz => {
+            on_log(format!(
+                "开始解压 tgz: {} ({artifact_size} 字节)，期望主程序: {primary_binary}（提示路径: {}）",
+                artifact_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| artifact_path.display().to_string()),
+                binary_path_hint.unwrap_or("无")
+            ));
+
             let file = File::open(artifact_path)?;
             let decoder = GzDecoder::new(file);
             let mut archive = Archive::new(decoder);
             let entries = archive
                 .entries()
                 .map_err(|e| AppError::Archive(format!("读取运行时 .tgz 条目失败: {e}")))?;
+
+            let mut matched_exact_primary = false;
+            let mut primary_final: Option<PathBuf> = None;
+            let mut installed_extras: HashMap<String, PathBuf> = HashMap::new();
+            let mut discovered_exes: Vec<String> = Vec::new();
 
             for entry_res in entries {
                 let mut entry = entry_res
@@ -192,37 +315,86 @@ pub fn install_runtime_artifact(
                     .path()
                     .map_err(|e| AppError::Archive(format!("读取归档路径失败: {e}")))?
                     .into_owned();
-                let Some(rel_path) = sanitize_relative_path(&raw_path, false)? else {
-                    continue;
+                let raw_display = raw_path.to_string_lossy().into_owned();
+                let rel_path = match sanitize_relative_path(&raw_path, false) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        on_log(format!("拒绝不安全 tgz 条目 '{raw_display}': {err}"));
+                        return Err(err);
+                    }
                 };
-                let Some(out_name) = match_target_binary_name(
-                    &rel_path,
-                    primary_binary,
-                    binary_path_hint,
-                    extra_binaries,
-                ) else {
+                let norm_rel = normalize_archive_str(&rel_path.to_string_lossy());
+                let rel_lower = norm_rel.trim_start_matches("./").to_ascii_lowercase();
+                let file_lower = rel_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+
+                if file_lower.ends_with(".exe") {
+                    discovered_exes.push(norm_rel.clone());
+                }
+
+                let is_exact_primary = hint_lower.as_ref().is_some_and(|h| rel_lower == *h);
+                let is_fallback_primary = !matched_exact_primary
+                    && primary_final.is_none()
+                    && file_lower == primary_lower;
+
+                let target_out: Option<(String, &'static str, bool)> = if is_exact_primary {
+                    Some((primary_binary.to_string(), "精确路径", true))
+                } else if is_fallback_primary {
+                    Some((primary_binary.to_string(), "文件名兜底", false))
+                } else if let Some(canonical_extra) = extra_lookup.get(&file_lower) {
+                    if !installed_extras.contains_key(&file_lower) {
+                        Some((canonical_extra.clone(), "附加文件", false))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let Some((out_name, mode_label, is_exact)) = target_out else {
                     continue;
                 };
 
                 let tmp_path = target_dir.join(format!("{out_name}.{}.tmp", uuid::Uuid::new_v4()));
-                {
+                let written = {
                     let mut out = File::create(&tmp_path)?;
-                    io::copy(&mut entry, &mut out)?;
-                }
+                    io::copy(&mut entry, &mut out)?
+                };
                 let final_path = target_dir.join(&out_name);
                 atomic_replace_file(&tmp_path, &final_path)?;
+                on_log(format!(
+                    "匹配到目标文件 [{mode_label}]: {raw_display} -> {} ({written} 字节)",
+                    final_path.display()
+                ));
+
                 if out_name.eq_ignore_ascii_case(primary_binary) {
-                    found_primary = true;
+                    primary_final = Some(final_path);
+                    if is_exact {
+                        matched_exact_primary = true;
+                    }
+                } else {
+                    installed_extras.insert(file_lower, final_path);
                 }
-                installed_paths.push(final_path);
+            }
+
+            let Some(p_path) = primary_final else {
+                let msg = format!(
+                    "未找到目标路径: hint={}, primary={primary_binary}; 压缩包内 .exe 条目: [{}]",
+                    binary_path_hint.unwrap_or("无"),
+                    format_exe_list(&discovered_exes)
+                );
+                on_log(msg.clone());
+                return Err(AppError::Archive(msg));
+            };
+
+            installed_paths.push(p_path);
+            for (_k, ep) in installed_extras {
+                installed_paths.push(ep);
             }
         }
-    }
-
-    if !found_primary {
-        return Err(AppError::Archive(format!(
-            "运行时压缩包中未找到目标可执行文件 {primary_binary}"
-        )));
     }
 
     Ok(installed_paths)
@@ -265,18 +437,31 @@ pub fn detect_archive_format(path: &Path) -> AppResult<ArchiveFormat> {
 }
 
 fn sanitize_relative_path(raw: &Path, strip_npm_package: bool) -> AppResult<Option<PathBuf>> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.contains('\0') {
+        return Err(AppError::Archive(format!(
+            "检测到不安全的归档路径（含空字符）: {raw_str}"
+        )));
+    }
+
+    let normalized = normalize_archive_str(&raw_str);
+    if normalized.starts_with('/') {
+        return Err(AppError::Archive(format!(
+            "检测到不安全的归档路径（禁止绝对路径/路径穿越）: {raw_str}"
+        )));
+    }
+
     let mut parts: Vec<String> = Vec::new();
-    for component in raw.components() {
-        match component {
-            Component::CurDir => continue,
-            Component::Normal(os) => parts.push(os.to_string_lossy().to_string()),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(AppError::Archive(format!(
-                    "检测到不安全的归档路径（禁止路径穿越）: {}",
-                    raw.to_string_lossy()
-                )));
-            }
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if seg == ".." || seg.contains(':') {
+            return Err(AppError::Archive(format!(
+                "检测到不安全的归档路径（禁止路径穿越）: {raw_str}"
+            )));
+        }
+        parts.push(seg.to_string());
     }
 
     if strip_npm_package && parts.first().is_some_and(|p| p == "package") {
@@ -355,7 +540,7 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> AppResult<()> {
         };
 
         let target = dest_dir.join(&rel_path);
-        if entry.is_dir() || raw_name.ends_with('/') {
+        if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
             fs::create_dir_all(&target)?;
         } else {
             if let Some(parent) = target.parent() {
@@ -791,6 +976,129 @@ mod tests {
         assert_eq!(
             fs::read(runtimes_dir.join("yt-dlp").join("yt-dlp.exe")).expect("read"),
             b"MZ-ytdlp"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_runtime_zip_handles_windows_backslashes_and_filename_fallback() {
+        let root = std::env::temp_dir().join(format!("hz-rt-bs-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("mkdir");
+        let runtimes_dir = root.join("runtimes");
+        let zip_path = root.join("ffmpeg-win.zip");
+
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("custom\\bin\\ffmpeg.exe", opts).expect("s1");
+            zip.write_all(b"MZ-ff").expect("w1");
+            zip.start_file("custom\\bin\\ffprobe.exe", opts).expect("s2");
+            zip.write_all(b"MZ-fp").expect("w2");
+            zip.finish().expect("finish");
+        }
+
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let installed = install_runtime_artifact_with_log(
+            &zip_path,
+            "ffmpeg",
+            "ffmpeg.exe",
+            Some(RuntimeArchiveType::Zip),
+            Some("other/ffmpeg.exe"),
+            &["ffprobe.exe".to_string()],
+            &runtimes_dir,
+            |msg| logs.borrow_mut().push(msg),
+        )
+        .expect("should fallback to filename match");
+
+        assert_eq!(installed.len(), 2);
+        assert_eq!(
+            fs::read(runtimes_dir.join("ffmpeg").join("ffmpeg.exe")).expect("read"),
+            b"MZ-ff"
+        );
+        assert_eq!(
+            fs::read(runtimes_dir.join("ffmpeg").join("ffprobe.exe")).expect("read"),
+            b"MZ-fp"
+        );
+        let log_lines = logs.borrow();
+        assert!(log_lines.iter().any(|l| l.contains("开始解压 zip")), "got {log_lines:?}");
+        assert!(log_lines.iter().any(|l| l.contains("匹配到目标文件 [文件名兜底]")), "got {log_lines:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_runtime_zip_rejects_backslash_traversal_and_drive_prefix() {
+        let root = std::env::temp_dir().join(format!("hz-rt-evil-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("mkdir");
+        let runtimes_dir = root.join("runtimes");
+
+        for (name, evil_entry) in [
+            ("traversal.zip", "..\\evil.exe"),
+            ("drive.zip", "C:\\evil.exe"),
+        ] {
+            let zip_path = root.join(name);
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file(evil_entry, opts).expect("start");
+            zip.write_all(b"evil").expect("write");
+            zip.finish().expect("finish");
+
+            let err = install_runtime_artifact(
+                &zip_path,
+                "deno",
+                "deno.exe",
+                Some(RuntimeArchiveType::Zip),
+                None,
+                &[],
+                &runtimes_dir,
+            )
+            .expect_err("must reject unsafe path");
+            assert!(
+                err.to_string().contains("路径穿越"),
+                "expected traversal error for {evil_entry}, got: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_runtime_zip_missing_binary_reports_available_exes() {
+        let root = std::env::temp_dir().join(format!("hz-rt-miss-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("mkdir");
+        let runtimes_dir = root.join("runtimes");
+        let zip_path = root.join("wrong.zip");
+
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("bin/other.exe", opts).expect("start");
+            zip.write_all(b"MZ-other").expect("write");
+            zip.finish().expect("finish");
+        }
+
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let err = install_runtime_artifact_with_log(
+            &zip_path,
+            "deno",
+            "deno.exe",
+            Some(RuntimeArchiveType::Zip),
+            Some("deno.exe"),
+            &[],
+            &runtimes_dir,
+            |msg| logs.borrow_mut().push(msg),
+        )
+        .expect_err("should fail when deno.exe is missing");
+
+        assert!(err.to_string().contains("other.exe"), "got: {err}");
+        assert!(
+            logs.borrow().iter().any(|l| l.contains("未找到目标路径") && l.contains("other.exe")),
+            "got: {:?}",
+            logs.borrow()
         );
 
         let _ = fs::remove_dir_all(&root);

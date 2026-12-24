@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, watch, Mutex, RwLock, Semaphore};
 
-use crate::archive::{extract_and_install_module, install_runtime_artifact};
+use crate::archive::{extract_and_install_module, install_runtime_artifact_with_log};
 use crate::config::{resolve_proxy_env, ProxyConfig, ResolvedProxy};
 use crate::downloader::{download_and_verify, expand_mirrors_with_prefixes, DownloadEvent};
 use crate::error::{AppError, AppResult};
@@ -422,9 +422,123 @@ impl TaskManager {
         let _ = app.emit(EVENT_TASK_UPDATED, snap);
 
         let dl_dir = paths.root_dir.join("downloads");
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
         let store_cb = self.store.clone();
         let app_cb = app.clone();
         let task_id_cb = task_id.clone();
+        let ev_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    DownloadEvent::Attempt { index, total, url } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::System,
+                            format!("attempt [{index}/{total}]: {url}"),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Response {
+                        url: _,
+                        status,
+                        content_length,
+                        content_type,
+                        accept_ranges,
+                        resumed_from,
+                    } => {
+                        let resume_tag = if resumed_from > 0 {
+                            format!(" | 续传起点: {resumed_from} bytes")
+                        } else {
+                            String::new()
+                        };
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::System,
+                            format!(
+                                "HTTP {status} | Content-Length: {} | Content-Type: {} | Accept-Ranges: {}{resume_tag}",
+                                format_byte_len(content_length),
+                                content_type.as_deref().unwrap_or("未知"),
+                                if accept_ranges { "bytes" } else { "no" },
+                            ),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Retry {
+                        url,
+                        attempt,
+                        max_retries,
+                        downloaded_bytes,
+                        total_bytes,
+                        use_range,
+                        reason,
+                    } => {
+                        let mode = if use_range {
+                            "Range 断点续传"
+                        } else {
+                            "重新下载"
+                        };
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stderr,
+                            format!(
+                                "镜像读取中断 ({url})，准备第 {attempt}/{max_retries} 次重试（{mode}，已下载 {downloaded_bytes}/{} bytes）: {reason}",
+                                total_bytes
+                                    .map(|t| t.to_string())
+                                    .unwrap_or_else(|| "未知".to_string()),
+                            ),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Progress {
+                        downloaded_bytes,
+                        total_bytes,
+                        percent,
+                    } => {
+                        let msg = match total_bytes {
+                            Some(total) => format!("已下载 {downloaded_bytes}/{total} 字节"),
+                            None => format!("已下载 {downloaded_bytes} 字节"),
+                        };
+                        let snap = {
+                            let mut guard = store_cb.write().await;
+                            guard.records.get_mut(&task_id_cb).map(|rec| {
+                                rec.progress = (percent * 0.8).clamp(0.0, 80.0);
+                                rec.stage = "downloading".to_string();
+                                rec.message = msg;
+                                rec.snapshot()
+                            })
+                        };
+                        if let Some(snap) = snap {
+                            let _ = app_cb.emit(EVENT_TASK_UPDATED, snap);
+                        }
+                    }
+                    DownloadEvent::Fallback { url, reason } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stderr,
+                            format!("mirror failed ({url}): {reason}"),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Verified { url, sha256, bytes } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stdout,
+                            format!("SHA-256 verified ({bytes} bytes): {sha256} from {url}"),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
 
         let download_res = download_and_verify(
             &mirrors,
@@ -433,68 +547,11 @@ impl TaskManager {
             &proxy,
             Some(cancel_rx),
             move |ev| {
-                let store = store_cb.clone();
-                let app = app_cb.clone();
-                let task_id = task_id_cb.clone();
-                tokio::spawn(async move {
-                    match ev {
-                        DownloadEvent::Attempt { index, total, url } => {
-                            append_log_and_emit(
-                                &store,
-                                &app,
-                                &task_id,
-                                LogStream::System,
-                                format!("attempt [{index}/{total}]: {url}"),
-                            )
-                            .await;
-                        }
-                        DownloadEvent::Progress {
-                            downloaded_bytes,
-                            total_bytes,
-                            percent,
-                        } => {
-                            let msg = match total_bytes {
-                                Some(total) => format!("已下载 {downloaded_bytes}/{total} 字节"),
-                                None => format!("已下载 {downloaded_bytes} 字节"),
-                            };
-                            let snap = {
-                                let mut guard = store.write().await;
-                                guard.records.get_mut(&task_id).map(|rec| {
-                                    rec.progress = (percent * 0.8).clamp(0.0, 80.0);
-                                    rec.stage = "downloading".to_string();
-                                    rec.message = msg;
-                                    rec.snapshot()
-                                })
-                            };
-                            if let Some(snap) = snap {
-                                let _ = app.emit(EVENT_TASK_UPDATED, snap);
-                            }
-                        }
-                        DownloadEvent::Fallback { url, reason } => {
-                            append_log_and_emit(
-                                &store,
-                                &app,
-                                &task_id,
-                                LogStream::Stderr,
-                                format!("mirror failed ({url}): {reason}"),
-                            )
-                            .await;
-                        }
-                        DownloadEvent::Verified { url, sha256, bytes } => {
-                            append_log_and_emit(
-                                &store,
-                                &app,
-                                &task_id,
-                                LogStream::Stdout,
-                                format!("SHA-256 verified ({bytes} bytes): {sha256} from {url}"),
-                            )
-                            .await;
-                        }
-                    }
-                });
+                let _ = ev_tx.send(ev);
             },
         )
         .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
 
         let archive_path = match download_res {
             Ok(p) => p,
@@ -654,9 +711,130 @@ impl TaskManager {
         let _ = app.emit(EVENT_TASK_UPDATED, snap);
 
         let dl_dir = paths.root_dir.join("downloads");
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
         let store_cb = self.store.clone();
         let app_cb = app.clone();
         let task_id_cb = task_id.clone();
+        let ev_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    DownloadEvent::Attempt { index, total, url } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::System,
+                            format!("命中镜像 [{index}/{total}]: {url}"),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Response {
+                        url: _,
+                        status,
+                        content_length,
+                        content_type,
+                        accept_ranges,
+                        resumed_from,
+                    } => {
+                        let resume_tag = if resumed_from > 0 {
+                            format!(" | 续传起点: {resumed_from} bytes")
+                        } else {
+                            String::new()
+                        };
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::System,
+                            format!(
+                                "响应头: HTTP {status} | Content-Length: {} | Content-Type: {} | Accept-Ranges: {}{resume_tag}",
+                                format_byte_len(content_length),
+                                content_type.as_deref().unwrap_or("未知"),
+                                if accept_ranges { "bytes" } else { "no" },
+                            ),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Retry {
+                        url,
+                        attempt,
+                        max_retries,
+                        downloaded_bytes,
+                        total_bytes,
+                        use_range,
+                        reason,
+                    } => {
+                        let mode = if use_range {
+                            "Range 断点续传"
+                        } else {
+                            "重新下载"
+                        };
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stderr,
+                            format!(
+                                "镜像读取中断 ({url})，准备第 {attempt}/{max_retries} 次重试（{mode}，已下载 {downloaded_bytes}/{} bytes）: {reason}",
+                                total_bytes
+                                    .map(|t| t.to_string())
+                                    .unwrap_or_else(|| "未知".to_string()),
+                            ),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Progress {
+                        downloaded_bytes,
+                        total_bytes,
+                        percent,
+                    } => {
+                        let msg = match total_bytes {
+                            Some(total) => format!(
+                                "已下载 {:.1} / {:.1} MB",
+                                downloaded_bytes as f64 / 1_048_576.0,
+                                total as f64 / 1_048_576.0
+                            ),
+                            None => format!(
+                                "已下载 {:.1} MB",
+                                downloaded_bytes as f64 / 1_048_576.0
+                            ),
+                        };
+                        let snap = {
+                            let mut guard = store_cb.write().await;
+                            guard.records.get_mut(&task_id_cb).map(|rec| {
+                                rec.progress = (percent * 0.85).clamp(0.0, 85.0);
+                                rec.stage = "downloading".to_string();
+                                rec.message = msg;
+                                rec.snapshot()
+                            })
+                        };
+                        if let Some(snap) = snap {
+                            let _ = app_cb.emit(EVENT_TASK_UPDATED, snap);
+                        }
+                    }
+                    DownloadEvent::Fallback { url, reason } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stderr,
+                            format!("镜像失败 ({url}): {reason}，切换下一源"),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Verified { url, sha256, bytes } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stdout,
+                            format!("SHA-256 验真通过 ({bytes} bytes): {sha256} ({url})"),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
 
         let download_res = download_and_verify(
             &mirrors,
@@ -665,75 +843,11 @@ impl TaskManager {
             &proxy,
             Some(cancel_rx),
             move |ev| {
-                let store = store_cb.clone();
-                let app = app_cb.clone();
-                let task_id = task_id_cb.clone();
-                tokio::spawn(async move {
-                    match ev {
-                        DownloadEvent::Attempt { index, total, url } => {
-                            append_log_and_emit(
-                                &store,
-                                &app,
-                                &task_id,
-                                LogStream::System,
-                                format!("命中镜像 [{index}/{total}]: {url}"),
-                            )
-                            .await;
-                        }
-                        DownloadEvent::Progress {
-                            downloaded_bytes,
-                            total_bytes,
-                            percent,
-                        } => {
-                            let msg = match total_bytes {
-                                Some(total) => format!(
-                                    "已下载 {:.1} / {:.1} MB",
-                                    downloaded_bytes as f64 / 1_048_576.0,
-                                    total as f64 / 1_048_576.0
-                                ),
-                                None => format!(
-                                    "已下载 {:.1} MB",
-                                    downloaded_bytes as f64 / 1_048_576.0
-                                ),
-                            };
-                            let snap = {
-                                let mut guard = store.write().await;
-                                guard.records.get_mut(&task_id).map(|rec| {
-                                    rec.progress = (percent * 0.85).clamp(0.0, 85.0);
-                                    rec.stage = "downloading".to_string();
-                                    rec.message = msg;
-                                    rec.snapshot()
-                                })
-                            };
-                            if let Some(snap) = snap {
-                                let _ = app.emit(EVENT_TASK_UPDATED, snap);
-                            }
-                        }
-                        DownloadEvent::Fallback { url, reason } => {
-                            append_log_and_emit(
-                                &store,
-                                &app,
-                                &task_id,
-                                LogStream::Stderr,
-                                format!("镜像失败 ({url}): {reason}，切换下一源"),
-                            )
-                            .await;
-                        }
-                        DownloadEvent::Verified { url, sha256, bytes } => {
-                            append_log_and_emit(
-                                &store,
-                                &app,
-                                &task_id,
-                                LogStream::Stdout,
-                                format!("SHA-256 验真通过 ({bytes} bytes): {sha256} ({url})"),
-                            )
-                            .await;
-                        }
-                    }
-                });
+                let _ = ev_tx.send(ev);
             },
         )
         .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
 
         let artifact_path = match download_res {
             Ok(p) => p,
@@ -795,8 +909,18 @@ impl TaskManager {
         let extras = pkg.extra_binaries.clone();
         let artifact_for_extract = artifact_path.clone();
 
+        let (extract_tx, mut extract_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let store_ex = self.store.clone();
+        let app_ex = app.clone();
+        let task_id_ex = task_id.clone();
+        let extract_log_task = tokio::spawn(async move {
+            while let Some(line) = extract_rx.recv().await {
+                append_log_and_emit(&store_ex, &app_ex, &task_id_ex, LogStream::System, line).await;
+            }
+        });
+
         let extract_res = tokio::task::spawn_blocking(move || {
-            install_runtime_artifact(
+            install_runtime_artifact_with_log(
                 &artifact_for_extract,
                 &rt_id,
                 &bin_name,
@@ -804,11 +928,15 @@ impl TaskManager {
                 binary_hint.as_deref(),
                 &extras,
                 &runtimes_dir,
+                move |msg| {
+                    let _ = extract_tx.send(msg);
+                },
             )
         })
         .await
         .map_err(|e| AppError::Internal(format!("解压线程异常: {e}")))
         .and_then(|r| r);
+        let _ = tokio::time::timeout(Duration::from_secs(2), extract_log_task).await;
 
         let _ = fs::remove_file(&artifact_path);
         self.cancel_handles.lock().await.remove(&task_id);
@@ -1100,6 +1228,13 @@ async fn handle_stream_output(
                 append_log_and_emit(store, app, task_id, LogStream::Stderr, formatted).await;
             }
         },
+    }
+}
+
+fn format_byte_len(value: Option<u64>) -> String {
+    match value {
+        Some(bytes) => format!("{bytes} bytes ({:.1} MB)", bytes as f64 / 1_048_576.0),
+        None => "未知".to_string(),
     }
 }
 

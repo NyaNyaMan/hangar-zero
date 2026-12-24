@@ -1,5 +1,5 @@
 use std::error::Error as StdError;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,8 +11,10 @@ use tokio::sync::watch;
 use crate::config::{resolve_proxy_url, ProxyConfig, ProxyMode};
 use crate::error::{AppError, AppResult};
 
-pub const CONNECT_TIMEOUT_SECS: u64 = 6;
-pub const READ_TIMEOUT_SECS: u64 = 60;
+pub const CONNECT_TIMEOUT_SECS: u64 = 10;
+pub const SOCKET_READ_TIMEOUT_SECS: u64 = 30;
+pub const CHUNK_IDLE_TIMEOUT_SECS: u64 = 25;
+pub const MAX_MIRROR_RETRIES: usize = 1;
 
 fn normalize_prefix(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -204,6 +206,23 @@ pub enum DownloadEvent {
         total: usize,
         url: String,
     },
+    Response {
+        url: String,
+        status: u16,
+        content_length: Option<u64>,
+        content_type: Option<String>,
+        accept_ranges: bool,
+        resumed_from: u64,
+    },
+    Retry {
+        url: String,
+        attempt: usize,
+        max_retries: usize,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        use_range: bool,
+        reason: String,
+    },
     Progress {
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
@@ -221,9 +240,12 @@ pub enum DownloadEvent {
 }
 
 pub fn build_http_client(proxy: &ProxyConfig) -> AppResult<reqwest::Client> {
+    // Do NOT set a total-request `.timeout(...)` here: large runtime archives
+    // (40-120 MB) would be aborted mid-transfer on slower domestic mirrors.
+    // Instead we enforce `connect_timeout` and per-chunk idle timeouts.
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .read_timeout(Duration::from_secs(READ_TIMEOUT_SECS))
+        .read_timeout(Duration::from_secs(SOCKET_READ_TIMEOUT_SECS))
         .user_agent("HangarZero/0.1.0");
 
     match proxy.mode {
@@ -316,6 +338,30 @@ pub async fn download_and_verify<F>(
 where
     F: Fn(DownloadEvent) + Send + Sync,
 {
+    download_and_verify_with_idle_timeout(
+        mirrors,
+        expected_sha256,
+        dest_dir,
+        proxy,
+        cancel_rx,
+        Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS),
+        on_event,
+    )
+    .await
+}
+
+async fn download_and_verify_with_idle_timeout<F>(
+    mirrors: &[String],
+    expected_sha256: &str,
+    dest_dir: &Path,
+    proxy: &ProxyConfig,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    chunk_idle_timeout: Duration,
+    on_event: F,
+) -> AppResult<PathBuf>
+where
+    F: Fn(DownloadEvent) + Send + Sync,
+{
     if mirrors.is_empty() {
         return Err(AppError::Network("模块包 mirrors 列表为空".to_string()));
     }
@@ -348,7 +394,16 @@ where
         let attempt_res = if let Some(local_path) = url_to_local_path(url) {
             copy_and_hash_local(&local_path, &tmp_path, cancel_rx.as_ref(), &on_event)
         } else {
-            stream_http_and_hash(&client, url, &tmp_path, proxy, cancel_rx.as_ref(), &on_event).await
+            stream_http_with_retry(
+                &client,
+                url,
+                &tmp_path,
+                proxy,
+                cancel_rx.clone(),
+                chunk_idle_timeout,
+                &on_event,
+            )
+            .await
         };
 
         match attempt_res {
@@ -363,7 +418,7 @@ where
                 }
                 let _ = fs::remove_file(&tmp_path);
                 let reason = format!(
-                    "SHA-256 校验不匹配（期望 {}，实际 {}），已销毁临时文件",
+                    "SHA-256 校验不匹配（已下载 {bytes} 字节，期望 {}，实际 {}），已销毁临时文件",
                     &expected[..12],
                     &actual_hash[..12]
                 );
@@ -436,82 +491,347 @@ where
     Ok((hex::encode(hasher.finalize()), downloaded))
 }
 
-async fn stream_http_and_hash<F>(
+fn format_opt_u64(value: Option<u64>) -> String {
+    value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "未知".to_string())
+}
+
+fn parse_content_range_total(header_value: &str) -> Option<u64> {
+    let (_range_part, total_part) = header_value.rsplit_once('/')?;
+    let total_trimmed = total_part.trim();
+    if total_trimmed == "*" {
+        return None;
+    }
+    total_trimmed.parse::<u64>().ok()
+}
+
+struct StreamFailure {
+    error: AppError,
+    retryable: bool,
+}
+
+impl StreamFailure {
+    fn retryable(msg: String) -> Self {
+        Self {
+            error: AppError::Network(msg),
+            retryable: true,
+        }
+    }
+
+    fn fatal(error: AppError) -> Self {
+        Self {
+            error,
+            retryable: false,
+        }
+    }
+}
+
+async fn stream_http_with_retry<F>(
     client: &reqwest::Client,
     url: &str,
     tmp_path: &Path,
     proxy: &ProxyConfig,
-    cancel_rx: Option<&watch::Receiver<bool>>,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    chunk_idle_timeout: Duration,
     on_event: &F,
 ) -> AppResult<(String, u64)>
 where
     F: Fn(DownloadEvent) + Send + Sync,
 {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| AppError::Network(format!("请求失败: {}", format_reqwest_error(&e, proxy))))?;
-
-    if !resp.status().is_success() {
-        return Err(AppError::Network(format!(
-            "服务器返回异常状态码 HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-
-    if let Some(content_type) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        if content_type.to_ascii_lowercase().contains("text/html") {
-            return Err(AppError::Network(format!(
-                "镜像返回了 HTML 误导/错误页 (Content-Type: {content_type})"
-            )));
-        }
-    }
-
-    let total_bytes = resp.content_length();
-    let mut dst = File::create(tmp_path)?;
-    let mut hasher = Sha256::new();
-    let mut stream = resp.bytes_stream();
     let mut downloaded = 0u64;
+    let mut expected_total: Option<u64> = None;
+    let mut hasher = Sha256::new();
     let mut last_reported_pct = -1.0f64;
     let mut last_reported_bytes = 0u64;
 
-    while let Some(chunk_res) = stream.next().await {
-        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+    for attempt in 0..=MAX_MIRROR_RETRIES {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(AppError::Conflict("任务已取消".to_string()));
         }
-        let chunk = chunk_res
-            .map_err(|e| AppError::Network(format!("读取流失败: {}", format_reqwest_error(&e, proxy))))?;
-        dst.write_all(&chunk)?;
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
 
+        let use_range = attempt > 0
+            && downloaded > 0
+            && expected_total.is_none_or(|total| downloaded < total);
+
+        let mut req = client.get(url);
+        if use_range {
+            req = req.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
+        }
+
+        let attempt_res = stream_single_http_attempt(
+            req,
+            url,
+            tmp_path,
+            proxy,
+            cancel_rx.as_mut(),
+            chunk_idle_timeout,
+            use_range,
+            &mut downloaded,
+            &mut expected_total,
+            &mut hasher,
+            &mut last_reported_pct,
+            &mut last_reported_bytes,
+            on_event,
+        )
+        .await;
+
+        match attempt_res {
+            Ok(()) => {
+                return Ok((hex::encode(hasher.finalize()), downloaded));
+            }
+            Err(failure) => {
+                if !failure.retryable || attempt >= MAX_MIRROR_RETRIES {
+                    return Err(failure.error);
+                }
+                let next_use_range = downloaded > 0
+                    && expected_total.is_none_or(|total| downloaded < total);
+                on_event(DownloadEvent::Retry {
+                    url: url.to_string(),
+                    attempt: attempt + 1,
+                    max_retries: MAX_MIRROR_RETRIES,
+                    downloaded_bytes: downloaded,
+                    total_bytes: expected_total,
+                    use_range: next_use_range,
+                    reason: failure.error.to_string(),
+                });
+            }
+        }
+    }
+
+    Err(AppError::Network(format!(
+        "镜像下载在重试后仍未完成（已下载 {downloaded} 字节）"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_single_http_attempt<F>(
+    req: reqwest::RequestBuilder,
+    url: &str,
+    tmp_path: &Path,
+    proxy: &ProxyConfig,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    chunk_idle_timeout: Duration,
+    sent_range: bool,
+    downloaded: &mut u64,
+    expected_total: &mut Option<u64>,
+    hasher: &mut Sha256,
+    last_reported_pct: &mut f64,
+    last_reported_bytes: &mut u64,
+    on_event: &F,
+) -> Result<(), StreamFailure>
+where
+    F: Fn(DownloadEvent) + Send + Sync,
+{
+    let resp = req.send().await.map_err(|e| {
+        let formatted = format_reqwest_error(&e, proxy);
+        let msg = format!(
+            "请求失败 | 已下载 {} 字节 | {formatted}",
+            *downloaded
+        );
+        StreamFailure::retryable(msg)
+    })?;
+
+    let status = resp.status();
+    let status_code = status.as_u16();
+    let content_length = resp.content_length();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let accept_ranges = resp
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if !status.is_success() {
+        let ct_display = content_type.as_deref().unwrap_or("未知");
+        let msg = format!(
+            "HTTP {status_code} | Content-Length: {} | Content-Type: {ct_display} | 已下载 {} 字节",
+            format_opt_u64(content_length),
+            *downloaded
+        );
+        return if status.is_server_error() {
+            Err(StreamFailure::retryable(msg))
+        } else {
+            Err(StreamFailure::fatal(AppError::Network(msg)))
+        };
+    }
+
+    if let Some(ref ct) = content_type {
+        if ct.to_ascii_lowercase().contains("text/html") {
+            return Err(StreamFailure::fatal(AppError::Network(format!(
+                "HTTP {status_code} 返回了 HTML 误导/错误页 (Content-Type: {ct}, Content-Length: {}, 已下载 {} 字节)",
+                format_opt_u64(content_length),
+                *downloaded
+            ))));
+        }
+    }
+
+    let resumed_from = if sent_range && status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let expected_prefix = format!("bytes {}-", *downloaded);
+        let range_ok = content_range
+            .as_deref()
+            .is_some_and(|cr| cr.trim().to_ascii_lowercase().starts_with(&expected_prefix));
+        if !range_ok {
+            return Err(StreamFailure::fatal(AppError::Network(format!(
+                "HTTP 206 Content-Range 不匹配（期望前缀 '{expected_prefix}'，实际 {:?}）| Content-Length: {} | 已下载 {} 字节",
+                content_range,
+                format_opt_u64(content_length),
+                *downloaded
+            ))));
+        }
+        if let Some(total) = content_range.as_deref().and_then(parse_content_range_total) {
+            *expected_total = Some(total);
+        } else if let (None, Some(rem)) = (*expected_total, content_length) {
+            *expected_total = Some(*downloaded + rem);
+        }
+        *downloaded
+    } else if sent_range && status == reqwest::StatusCode::OK {
+        // Server ignored Range header; reset local temp file and hash state from byte 0.
+        *downloaded = 0;
+        *expected_total = content_length;
+        *hasher = Sha256::new();
+        *last_reported_pct = -1.0;
+        *last_reported_bytes = 0;
+        0
+    } else if sent_range {
+        return Err(StreamFailure::fatal(AppError::Network(format!(
+            "HTTP {status_code} 续传响应异常 | Content-Length: {} | Content-Range: {:?} | 已下载 {} 字节",
+            format_opt_u64(content_length),
+            content_range,
+            *downloaded
+        ))));
+    } else {
+        *downloaded = 0;
+        *expected_total = content_length;
+        *hasher = Sha256::new();
+        *last_reported_pct = -1.0;
+        *last_reported_bytes = 0;
+        0
+    };
+
+    on_event(DownloadEvent::Response {
+        url: url.to_string(),
+        status: status_code,
+        content_length,
+        content_type: content_type.clone(),
+        accept_ranges,
+        resumed_from,
+    });
+
+    let mut dst = if resumed_from > 0 {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(tmp_path)
+            .map_err(|e| StreamFailure::fatal(AppError::Io(e)))?
+    } else {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(tmp_path)
+            .map_err(|e| StreamFailure::fatal(AppError::Io(e)))?
+    };
+
+    let mut stream = resp.bytes_stream();
+    let total_for_msg = *expected_total;
+
+    loop {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(StreamFailure::fatal(AppError::Conflict(
+                "任务已取消".to_string(),
+            )));
+        }
+
+        let timed_chunk = match cancel_rx.as_deref_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        match changed {
+                            Ok(()) if *rx.borrow() => {
+                                return Err(StreamFailure::fatal(AppError::Conflict("任务已取消".to_string())));
+                            }
+                            Ok(()) => continue,
+                            Err(_) => {
+                                cancel_rx = None;
+                                continue;
+                            }
+                        }
+                    }
+                    res = tokio::time::timeout(chunk_idle_timeout, stream.next()) => res,
+                }
+            }
+            None => tokio::time::timeout(chunk_idle_timeout, stream.next()).await,
+        };
+
+        let Some(chunk_res) = timed_chunk.map_err(|_| {
+            StreamFailure::retryable(format!(
+                "流式读取空闲超时（{}s 无新数据）| HTTP {status_code} | Content-Length: {} | 已下载 {} 字节",
+                chunk_idle_timeout.as_secs(),
+                format_opt_u64(total_for_msg),
+                *downloaded
+            ))
+        })? else {
+            break;
+        };
+
+        let chunk = chunk_res.map_err(|e| {
+            StreamFailure::retryable(format!(
+                "读取流中断 | HTTP {status_code} | Content-Length: {} | 已下载 {} 字节 | {}",
+                format_opt_u64(total_for_msg),
+                *downloaded,
+                format_reqwest_error(&e, proxy)
+            ))
+        })?;
+
+        dst.write_all(&chunk)
+            .map_err(|e| StreamFailure::fatal(AppError::Io(e)))?;
+        hasher.update(&chunk);
+        *downloaded += chunk.len() as u64;
+
+        let total_bytes = *expected_total;
         let percent = total_bytes
             .filter(|t| *t > 0)
-            .map(|t| ((downloaded as f64 / t as f64) * 1000.0).round() / 10.0)
+            .map(|t| ((*downloaded as f64 / t as f64) * 1000.0).round() / 10.0)
             .unwrap_or(0.0);
 
         let should_emit = match total_bytes {
-            Some(_) => percent - last_reported_pct >= 1.0 || total_bytes == Some(downloaded),
-            None => downloaded - last_reported_bytes >= 256 * 1024,
+            Some(_) => percent - *last_reported_pct >= 1.0 || total_bytes == Some(*downloaded),
+            None => *downloaded - *last_reported_bytes >= 256 * 1024,
         };
         if should_emit {
-            last_reported_pct = percent;
-            last_reported_bytes = downloaded;
+            *last_reported_pct = percent;
+            *last_reported_bytes = *downloaded;
             on_event(DownloadEvent::Progress {
-                downloaded_bytes: downloaded,
+                downloaded_bytes: *downloaded,
                 total_bytes,
                 percent,
             });
         }
     }
 
-    dst.flush()?;
-    Ok((hex::encode(hasher.finalize()), downloaded))
+    dst.flush()
+        .map_err(|e| StreamFailure::fatal(AppError::Io(e)))?;
+
+    if let Some(total) = *expected_total {
+        if *downloaded < total {
+            return Err(StreamFailure::retryable(format!(
+                "连接提前结束（EOF）| HTTP {status_code} | Content-Length: {total} | 已下载 {} 字节",
+                *downloaded
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -738,5 +1058,226 @@ mod tests {
             formatted.contains("直连模式"),
             "expected proxy guidance hint, got: {formatted}"
         );
+    }
+
+    #[tokio::test]
+    async fn downloader_resumes_mid_stream_eof_via_range_on_same_mirror() {
+        use tokio::io::AsyncReadExt;
+
+        let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let split_at = 400usize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let payload_srv = payload.clone();
+
+        tokio::spawn(async move {
+            // Connection 1: announce full Content-Length, send only `split_at` bytes, then drop.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv[..split_at]).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+            // Connection 2: expect Range header and return 206 Partial Content.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let expected_hdr = format!("range: bytes={split_at}-");
+                assert!(
+                    req_text.contains(&expected_hdr),
+                    "expected Range header '{expected_hdr}', got: {req_text}"
+                );
+                let rem = &payload_srv[split_at..];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {split_at}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len() - 1,
+                    payload_srv.len(),
+                    rem.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(rem).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/runtime.zip");
+        let temp_dir = std::env::temp_dir().join(format!("hz-dl-range-{}", uuid::Uuid::new_v4()));
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: None,
+        };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_cb = events.clone();
+
+        let result_path = download_and_verify_with_idle_timeout(
+            &[url],
+            &expected_sha,
+            &temp_dir,
+            &proxy,
+            None,
+            Duration::from_secs(5),
+            move |ev| {
+                let mut log = events_cb.lock().expect("lock");
+                match ev {
+                    DownloadEvent::Response {
+                        status,
+                        resumed_from,
+                        accept_ranges,
+                        ..
+                    } => log.push(format!("resp:{status}:from={resumed_from}:ar={accept_ranges}")),
+                    DownloadEvent::Retry {
+                        use_range,
+                        downloaded_bytes,
+                        ..
+                    } => log.push(format!("retry:range={use_range}:at={downloaded_bytes}")),
+                    _ => {}
+                }
+            },
+        )
+        .await
+        .expect("should resume via Range and succeed on single mirror");
+
+        assert_eq!(fs::read(&result_path).expect("read"), payload);
+        let captured = events.lock().expect("lock").clone();
+        assert!(captured.iter().any(|e| e == "resp:200:from=0:ar=true"), "got {captured:?}");
+        assert!(captured.iter().any(|e| e == &format!("retry:range=true:at={split_at}")), "got {captured:?}");
+        assert!(captured.iter().any(|e| e == &format!("resp:206:from={split_at}:ar=true")), "got {captured:?}");
+
+        let _ = fs::remove_file(&result_path);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn downloader_retries_from_zero_when_server_ignores_range() {
+        use tokio::io::AsyncReadExt;
+
+        let payload: Vec<u8> = (0..512).map(|i| ((i * 7) % 256) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let payload_srv = payload.clone();
+
+        tokio::spawn(async move {
+            // Connection 1: send truncated 200 OK.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv[..150]).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+            // Connection 2: ignore Range and return full 200 OK.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/full.zip");
+        let temp_dir = std::env::temp_dir().join(format!("hz-dl-reset-{}", uuid::Uuid::new_v4()));
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: None,
+        };
+
+        let result_path = download_and_verify_with_idle_timeout(
+            &[url],
+            &expected_sha,
+            &temp_dir,
+            &proxy,
+            None,
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .expect("should reset and succeed when server ignores Range");
+
+        assert_eq!(fs::read(&result_path).expect("read"), payload);
+        let _ = fs::remove_file(&result_path);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn downloader_fails_over_on_chunk_idle_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        let payload = b"healthy-mirror-after-stall".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            // Serve stalling responses for both initial attempt and the 1 retry.
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(b"12345").await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
+            }
+        });
+
+        let stall_url = format!("http://127.0.0.1:{port}/stall.zip");
+        let good_url = spawn_one_shot_http("200 OK", payload.clone()).await;
+        let temp_dir = std::env::temp_dir().join(format!("hz-dl-idle-{}", uuid::Uuid::new_v4()));
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: None,
+        };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_cb = events.clone();
+
+        let result_path = download_and_verify_with_idle_timeout(
+            &[stall_url, good_url],
+            &expected_sha,
+            &temp_dir,
+            &proxy,
+            None,
+            Duration::from_millis(250),
+            move |ev| {
+                if let DownloadEvent::Fallback { reason, .. } = ev {
+                    events_cb.lock().expect("lock").push(reason);
+                }
+            },
+        )
+        .await
+        .expect("should fail over after idle timeout");
+
+        assert_eq!(fs::read(&result_path).expect("read"), payload);
+        let reasons = events.lock().expect("lock");
+        assert!(
+            reasons.iter().any(|r| r.contains("空闲超时") && r.contains("已下载 5 字节")),
+            "expected idle timeout reason with downloaded bytes, got: {reasons:?}"
+        );
+        let _ = fs::remove_file(&result_path);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
