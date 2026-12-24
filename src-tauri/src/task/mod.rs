@@ -573,7 +573,12 @@ impl TaskManager {
                     (
                         rec.snapshot(),
                         LogStream::System,
-                        format!("installed module {} v{} to {:?}", manifest.id, manifest.version, manifest.install_dir),
+                        format!(
+                            "installed module {} v{} to {}",
+                            manifest.id,
+                            manifest.version,
+                            manifest.install_dir.as_deref().unwrap_or("-")
+                        ),
                         true,
                     )
                 }
@@ -824,13 +829,15 @@ impl TaskManager {
                     rec.stage = "completed".to_string();
                     rec.message = format!("已就绪 {} v{}（{} 个文件）", runtime_name, version, installed_files.len());
                     rec.output_path = Some(target_dir.to_string_lossy().to_string());
+                    let joined = installed_files
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     (
                         rec.snapshot(),
                         LogStream::System,
-                        format!(
-                            "installed runtime {runtime_id} v{version}: {:?}",
-                            installed_files
-                        ),
+                        format!("installed runtime {runtime_id} v{version}: {joined}"),
                         true,
                     )
                 }
