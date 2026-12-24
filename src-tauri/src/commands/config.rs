@@ -1,0 +1,208 @@
+use std::path::PathBuf;
+
+use tauri::{AppHandle, Emitter, State};
+
+use crate::archive::install_runtime_artifact;
+use crate::config::{self, AppConfig};
+use crate::error::{AppError, AppResult};
+use crate::paths::AppPaths;
+use crate::registry::{self, RegistryProbeResult};
+use crate::runtime::{self, find_runtime_spec, RuntimeSource, RuntimeStatus};
+use crate::task::model::TaskRecord;
+use crate::task::runner::ProcessSpec;
+use crate::task::EVENT_RUNTIMES_CHANGED;
+use crate::AppState;
+
+#[tauri::command]
+pub fn get_app_paths(state: State<'_, AppState>) -> AppPaths {
+    state.paths.clone()
+}
+
+#[tauri::command]
+pub async fn get_config(state: State<'_, AppState>) -> AppResult<AppConfig> {
+    let cfg = state.config.read().await;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+pub async fn save_config(state: State<'_, AppState>, config: AppConfig) -> AppResult<AppConfig> {
+    config::save_atomic(&state.paths, &config)?;
+    let mut guard = state.config.write().await;
+    *guard = config.clone();
+    Ok(config)
+}
+
+#[tauri::command]
+pub async fn get_active_registry_source(
+    state: State<'_, AppState>,
+) -> AppResult<Option<RegistryProbeResult>> {
+    Ok(state.active_registry_source.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn test_registry_connectivity(
+    state: State<'_, AppState>,
+) -> AppResult<RegistryProbeResult> {
+    let cfg = state.config.read().await.clone();
+    let result = registry::test_registry_connectivity(&cfg).await;
+    let mut guard = state.active_registry_source.write().await;
+    *guard = Some(result.clone());
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn get_runtime_statuses(state: State<'_, AppState>) -> AppResult<Vec<RuntimeStatus>> {
+    let manual_paths = state.config.read().await.runtime_paths.clone();
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || runtime::inspect_runtimes(&paths, &manual_paths))
+        .await
+        .map_err(|e| AppError::Internal(format!("探测运行环境失败: {e}")))
+}
+
+#[tauri::command]
+pub async fn set_runtime_path(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    path: Option<String>,
+) -> AppResult<Vec<RuntimeStatus>> {
+    if find_runtime_spec(&runtime_id).is_none() {
+        return Err(AppError::InvalidParams(format!("未知运行时 ID: {runtime_id}")));
+    }
+
+    let updated_cfg = {
+        let mut cfg = state.config.write().await;
+        match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                let candidate = PathBuf::from(p);
+                if !candidate.is_file() {
+                    return Err(AppError::InvalidParams(format!("指定的可执行文件不存在: {p}")));
+                }
+                cfg.runtime_paths.insert(runtime_id, p.to_string());
+            }
+            None => {
+                cfg.runtime_paths.remove(&runtime_id);
+            }
+        }
+        config::save_atomic(&state.paths, &cfg)?;
+        cfg.clone()
+    };
+
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || runtime::inspect_runtimes(&paths, &updated_cfg.runtime_paths))
+        .await
+        .map_err(|e| AppError::Internal(format!("探测运行环境失败: {e}")))
+}
+
+#[tauri::command]
+pub async fn install_runtime(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    runtime_id: String,
+) -> AppResult<TaskRecord> {
+    let spec = find_runtime_spec(&runtime_id)
+        .ok_or_else(|| AppError::InvalidParams(format!("未知运行时 ID: {runtime_id}")))?;
+
+    let cfg = state.config.read().await.clone();
+    let paths = state.paths.clone();
+    let (version, pkg) = registry::fetch_runtime_package(&cfg, &runtime_id).await?;
+
+    state
+        .task_manager
+        .submit_runtime_install_task(
+            app,
+            paths,
+            cfg.proxy,
+            cfg.github_mirror_prefix,
+            spec.id.to_string(),
+            spec.name.to_string(),
+            spec.binary.to_string(),
+            version,
+            pkg,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn import_local_runtime(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    runtime_id: String,
+    archive_path: String,
+) -> AppResult<Vec<RuntimeStatus>> {
+    let spec = find_runtime_spec(&runtime_id)
+        .ok_or_else(|| AppError::InvalidParams(format!("未知运行时 ID: {runtime_id}")))?;
+
+    let file_path = PathBuf::from(archive_path.trim());
+    if !file_path.is_file() {
+        return Err(AppError::InvalidParams(format!(
+            "选择的本地运行时包不存在: {archive_path}"
+        )));
+    }
+
+    let runtimes_dir = state.paths.runtimes_dir.clone();
+    let rt_id = spec.id.to_string();
+    let binary = spec.binary.to_string();
+    let extras: Vec<String> = spec.extra_binaries.iter().map(|s| s.to_string()).collect();
+
+    tokio::task::spawn_blocking(move || {
+        install_runtime_artifact(
+            &file_path,
+            &rt_id,
+            &binary,
+            None,
+            None,
+            &extras,
+            &runtimes_dir,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("导入本地运行时异常: {e}")))??;
+
+    let _ = app.emit(EVENT_RUNTIMES_CHANGED, ());
+
+    let manual_paths = state.config.read().await.runtime_paths.clone();
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || runtime::inspect_runtimes(&paths, &manual_paths))
+        .await
+        .map_err(|e| AppError::Internal(format!("探测运行环境失败: {e}")))
+}
+
+#[tauri::command]
+pub async fn update_yt_dlp(app: AppHandle, state: State<'_, AppState>) -> AppResult<TaskRecord> {
+    let spec_meta = find_runtime_spec("yt-dlp")
+        .ok_or_else(|| AppError::Internal("未找到 yt-dlp 运行时定义".to_string()))?;
+
+    let (manual_paths, proxy) = {
+        let cfg = state.config.read().await;
+        (cfg.runtime_paths.clone(), config::resolve_proxy_env(&cfg.proxy))
+    };
+
+    let (source, binary_path) =
+        runtime::resolve_runtime_location(&state.paths, &manual_paths, spec_meta);
+    if source == RuntimeSource::Missing {
+        return Err(AppError::InvalidParams(
+            "未检测到已安装的 yt-dlp.exe，请先下载安装或手动绑定路径".to_string(),
+        ));
+    }
+
+    let proc_spec = ProcessSpec {
+        program: binary_path,
+        args: vec!["-U".to_string()],
+        proxy,
+        cwd: None,
+        extra_env: Vec::new(),
+        cleanup_files: Vec::new(),
+    };
+
+    state
+        .task_manager
+        .submit_command_task(
+            app,
+            "runtime:yt-dlp-update".to_string(),
+            "共享运行时更新".to_string(),
+            "yt-dlp 自身热更新 (-U)".to_string(),
+            proc_spec,
+            Some(EVENT_RUNTIMES_CHANGED),
+        )
+        .await
+}

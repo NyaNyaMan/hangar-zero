@@ -1,0 +1,65 @@
+:root,
+:root[data-theme="light"] {
+  --bg-app: #F8F8F7;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F1F1EF;
+  --bg-hover: #ECECE9;
+  --bg-active: #E6E6E2;
+
+  --border-subtle: #E6E6E4;
+  --border-strong: #D4D4D0;
+
+  --text-primary: #1F1F1E;
+  --text-secondary: #6E6E6A;
+  --text-muted: #8C8C87;
+
+  --accent: #2F6FEB;
+  --accent-hover: #255ED0;
+  --accent-fg: #FFFFFF;
+
+  --status-success: #1F7A4C;
+  --status-danger: #C42B1C;
+  --status-warning: #9A6700;
+
+  --titlebar-close-hover-bg: #C42B1C;
+  --titlebar-close-hover-fg: #FFFFFF;
+
+  --scrollbar-thumb: #D4D4D0;
+  --scrollbar-thumb-hover: #BEBEBA;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, monospace;
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg-app: #141415;
+  --bg-surface: #1C1C1E;
+  --bg-subtle: #232326;
+  --bg-hover: #27272A;
+  --bg-active: #2E2E32;
+
+  --border-subtle: #2A2A2D;
+  --border-strong: #3A3A3F;
+
+  --text-primary: #EDEDEC;
+  --text-secondary: #8E8E93;
+  --text-muted: #6C6C72;
+
+  --accent: #4C8DFF;
+  --accent-hover: #3B7DF2;
+  --accent-fg: #FFFFFF;
+
+  --status-success: #3FB978;
+  --status-danger: #E05A4F;
+  --status-warning: #D29922;
+
+  --titlebar-close-hover-bg: #C42B1C;
+  --titlebar-close-hover-fg: #FFFFFF;
+
+  --scrollbar-thumb: #3A3A3F;
+  --scrollbar-thumb-hover: #4A4A50;
+
+  color-scheme: dark;
+}
