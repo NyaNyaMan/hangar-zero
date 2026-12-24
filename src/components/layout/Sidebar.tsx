@@ -19,9 +19,20 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export const Sidebar: React.FC = () => {
-  const { activeTab, setActiveTab, config, activeRegistrySource } =
-    useAppStore();
+  const {
+    activeTab,
+    setActiveTab,
+    appVersion,
+    config,
+    activeRegistrySource,
+    updateStatus,
+  } = useAppStore();
   const { activeCount } = useTaskStore();
+
+  const moduleUpdateCount = updateStatus?.module_updates.length ?? 0;
+  const hasSettingsUpdate = Boolean(
+    updateStatus?.app.has_update || (updateStatus?.runtime_updates.length ?? 0) > 0,
+  );
 
   const sourceSummary =
     config?.registry_mode === "custom"
@@ -62,10 +73,23 @@ export const Sidebar: React.FC = () => {
                 <span className="truncate">{item.label}</span>
               </span>
 
+              {item.id === "registry" && moduleUpdateCount > 0 && (
+                <span className="font-mono-tabular text-[11px] leading-none px-1.5 py-0.5 rounded-[4px] bg-[var(--accent)] text-[var(--accent-fg)]">
+                  {moduleUpdateCount}
+                </span>
+              )}
+
               {item.id === "tasks" && activeCount > 0 && (
                 <span className="font-mono-tabular text-[11px] leading-none px-1.5 py-0.5 rounded-[4px] bg-[var(--accent)] text-[var(--accent-fg)]">
                   {activeCount}
                 </span>
+              )}
+
+              {item.id === "settings" && hasSettingsUpdate && (
+                <span
+                  aria-label="有可用更新"
+                  className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0"
+                />
               )}
             </button>
           );
@@ -74,7 +98,7 @@ export const Sidebar: React.FC = () => {
 
       <div className="mt-auto pt-3 px-2.5 border-t border-[var(--border-subtle)]">
         <p className="text-[11px] font-mono-tabular text-[var(--text-muted)] leading-snug">
-          Hangar Zero v0.1.0
+          Hangar Zero v{appVersion}
         </p>
         <p className="text-[11px] text-[var(--text-secondary)] mt-0.5 truncate">
           {sourceSummary}

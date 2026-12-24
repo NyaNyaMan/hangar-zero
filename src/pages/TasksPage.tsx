@@ -60,7 +60,9 @@ export const TasksPage: React.FC = () => {
               任务队列为空
             </p>
             <p className="text-[12px] text-[var(--text-secondary)] mt-1">
-              可前往「已装模块」启动内置 Mock 子进程验证进度条、日志与中止流程。
+              {import.meta.env.DEV
+                ? "可前往「已装模块」启动内置 Mock 子进程验证进度条、日志与中止流程。"
+                : "可前往「已装模块」运行工具，或前往「模块仓库」安装新模块。"}
             </p>
           </div>
           <Button

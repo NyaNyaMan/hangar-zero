@@ -4,11 +4,16 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
+#[cfg(any(debug_assertions, test))]
 use flate2::write::GzEncoder;
+#[cfg(any(debug_assertions, test))]
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
+#[cfg(any(debug_assertions, test))]
 use serde_json::json;
-use tar::{Archive, Builder, EntryType, Header};
+use tar::{Archive, EntryType};
+#[cfg(any(debug_assertions, test))]
+use tar::{Builder, Header};
 use zip::ZipArchive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +405,7 @@ where
     Ok(installed_paths)
 }
 
+#[cfg(any(debug_assertions, test))]
 use crate::downloader::compute_file_sha256;
 use crate::error::{AppError, AppResult};
 use crate::module::{validate_manifest, ModuleManifest};
@@ -669,6 +675,7 @@ pub fn extract_and_install_module(
     Ok(manifest)
 }
 
+#[cfg(any(debug_assertions, test))]
 fn append_bytes(builder: &mut Builder<GzEncoder<File>>, path: &str, data: &[u8]) -> AppResult<()> {
     let mut header = Header::new_gnu();
     header.set_size(data.len() as u64);
@@ -682,6 +689,7 @@ fn append_bytes(builder: &mut Builder<GzEncoder<File>>, path: &str, data: &[u8])
 
 /// Generates a deterministic npm-layout `.tgz` fixture (`package/manifest.json` +
 /// `package/worker.cmd`) exercising all 7 `ui_schema` controls and UTF-8 JSON-Lines output.
+#[cfg(any(debug_assertions, test))]
 pub fn create_demo_tgz(dest_path: &Path) -> AppResult<(String, u64)> {
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;

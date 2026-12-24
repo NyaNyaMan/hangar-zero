@@ -12,6 +12,7 @@ import {
 
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
+import { formatBytes } from "../lib/labels";
 import { RUNTIME_SOURCE_META } from "../lib/labels";
 import { api } from "../lib/tauri";
 import { useAppStore } from "../stores/useAppStore";
@@ -38,17 +39,24 @@ const REGISTRY_MODE_OPTIONS: { value: RegistryMode; label: string }[] = [
 
 export const SettingsPage: React.FC = () => {
   const {
+    appVersion,
     config,
     paths,
     runtimes,
     activeRegistrySource,
     setActiveRegistrySource,
+    updateStatus,
+    checkingUpdates,
+    updateError,
+    checkForUpdates,
     refreshRuntimes,
     updateConfig,
     setThemeMode,
     setActiveTab,
   } = useAppStore();
   const { upsertTask } = useTaskStore();
+  const [installingAppUpdate, setInstallingAppUpdate] = useState(false);
+  const [appUpdateActionError, setAppUpdateActionError] = useState<string | null>(null);
 
   const [proxyMode, setProxyMode] = useState<ProxyMode>("system");
   const [proxyUrl, setProxyUrl] = useState("");
@@ -205,6 +213,30 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleToggleAutoCheckUpdates = async (checked: boolean) => {
+    if (!config) return;
+    setAppUpdateActionError(null);
+    try {
+      await updateConfig({ ...config, auto_check_updates: checked });
+    } catch (err) {
+      setAppUpdateActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInstallAppUpdate = async () => {
+    setInstallingAppUpdate(true);
+    setAppUpdateActionError(null);
+    try {
+      const task = await api.downloadAndInstallAppUpdate();
+      upsertTask(task);
+      setActiveTab("tasks");
+    } catch (err) {
+      setAppUpdateActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingAppUpdate(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-5">
       <header className="flex flex-col gap-1">
@@ -212,9 +244,126 @@ export const SettingsPage: React.FC = () => {
           设置
         </h1>
         <p className="text-[13px] text-[var(--text-secondary)]">
-          配置外观主题、便携运行时多源下载、代理透传、GitHub 加速前缀与本地数据目录。
+          配置版本更新、外观主题、便携运行时多源下载、代理透传与本地数据目录。
         </p>
       </header>
+
+      {/* Application Version & 3-in-1 Updates */}
+      <section className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-[13px] font-medium text-[var(--text-primary)]">
+                应用版本与更新
+              </h2>
+              <Badge tone="neutral">v{appVersion}</Badge>
+              {checkingUpdates ? (
+                <Badge tone="neutral">检查中...</Badge>
+              ) : updateStatus?.app.has_update && updateStatus.app.latest_version ? (
+                <Badge tone="accent">
+                  发现新版本 v{updateStatus.app.latest_version}
+                </Badge>
+              ) : updateStatus ? (
+                <Badge tone="success">已是最新版本</Badge>
+              ) : null}
+            </div>
+            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+              通过官方免代理索引源统一检测宿主本体、已装模块与便携运行时更新。
+            </p>
+          </div>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={checkingUpdates}
+            onClick={() => void checkForUpdates(false)}
+          >
+            <RefreshCw size={13} strokeWidth={1.5} />
+            {checkingUpdates ? "检查中..." : "检查更新"}
+          </Button>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-[12px] text-[var(--text-primary)] w-fit cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={config?.auto_check_updates ?? true}
+            onChange={(e) => void handleToggleAutoCheckUpdates(e.target.checked)}
+            className="accent-[var(--accent)]"
+          />
+          <span>启动时自动检查更新</span>
+        </label>
+
+        {updateStatus && (
+          <div className="flex items-center gap-3 flex-wrap text-[12px] text-[var(--text-secondary)] pt-2 border-t border-[var(--border-subtle)]">
+            <span className="font-mono-tabular">
+              宿主：
+              {updateStatus.app.has_update && updateStatus.app.latest_version
+                ? `可升至 v${updateStatus.app.latest_version}`
+                : "最新"}
+            </span>
+            <span className="font-mono-tabular">
+              模块：{updateStatus.module_updates.length} 项可更新
+            </span>
+            {updateStatus.module_updates.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("registry")}
+                className="text-[var(--accent)] hover:underline cursor-pointer"
+              >
+                前往模块仓库
+              </button>
+            )}
+            <span className="font-mono-tabular">
+              运行时：{updateStatus.runtime_updates.length} 项可更新
+            </span>
+          </div>
+        )}
+
+        {updateStatus?.app.has_update && updateStatus.app.latest_version && (
+          <div className="rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                  Hangar Zero v{updateStatus.app.latest_version}
+                </span>
+                {updateStatus.app.published_at && (
+                  <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                    {updateStatus.app.published_at.slice(0, 10)}
+                  </span>
+                )}
+                {updateStatus.app.package?.size_bytes ? (
+                  <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                    {formatBytes(updateStatus.app.package.size_bytes)}
+                  </span>
+                ) : null}
+              </div>
+
+              {updateStatus.app.package && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={installingAppUpdate}
+                  onClick={() => void handleInstallAppUpdate()}
+                >
+                  <Download size={13} strokeWidth={1.5} />
+                  {installingAppUpdate ? "准备中..." : "下载并安装更新"}
+                </Button>
+              )}
+            </div>
+            {updateStatus.app.notes && (
+              <p className="text-[12px] text-[var(--text-secondary)] whitespace-pre-line">
+                {updateStatus.app.notes}
+              </p>
+            )}
+          </div>
+        )}
+
+        {(updateError || appUpdateActionError) && (
+          <div className="rounded-[4px] border border-[var(--status-danger)] bg-[var(--bg-subtle)] px-3 py-2 text-[12px] text-[var(--status-danger)] break-all">
+            {appUpdateActionError ?? updateError}
+          </div>
+        )}
+      </section>
 
       {/* Appearance */}
       <section className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
@@ -287,6 +436,9 @@ export const SettingsPage: React.FC = () => {
           {runtimes.map((rt) => {
             const sourceMeta = RUNTIME_SOURCE_META[rt.source];
             const isBusy = runtimeBusy?.endsWith(`:${rt.id}`) ?? false;
+            const rtUpdate = updateStatus?.runtime_updates.find(
+              (u) => u.id === rt.id,
+            );
             return (
               <div key={rt.id} className="py-3 flex flex-col gap-2">
                 <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -297,6 +449,11 @@ export const SettingsPage: React.FC = () => {
                       </span>
                       <Badge tone={sourceMeta.tone}>{sourceMeta.label}</Badge>
                       {rt.optional && <Badge tone="neutral">可选增强</Badge>}
+                      {rtUpdate && (
+                        <Badge tone="accent">
+                          有新版 v{rtUpdate.latest_version}
+                        </Badge>
+                      )}
                     </div>
                     <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
                       {rt.description}

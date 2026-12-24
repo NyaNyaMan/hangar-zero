@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(any(debug_assertions, test))]
+use serde_json::json;
+use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
@@ -169,6 +171,7 @@ pub fn validate_manifest(manifest: &ModuleManifest) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(any(debug_assertions, test))]
 pub fn builtin_mock_module() -> ModuleManifest {
     ModuleManifest {
         id: BUILTIN_MOCK_MODULE_ID.to_string(),
@@ -321,9 +324,16 @@ pub fn list_installed_modules(paths: &AppPaths) -> Vec<ModuleManifest> {
     }
 
     external.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut all = vec![builtin_mock_module()];
-    all.extend(external);
-    all
+    #[cfg(debug_assertions)]
+    {
+        let mut all = vec![builtin_mock_module()];
+        all.extend(external);
+        all
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        external
+    }
 }
 
 pub fn uninstall_module(paths: &AppPaths, module_id: &str) -> AppResult<()> {

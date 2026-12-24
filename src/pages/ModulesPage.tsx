@@ -16,10 +16,15 @@ export const ModulesPage: React.FC = () => {
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const visibleModules = useMemo(
+    () => (import.meta.env.DEV ? modules : modules.filter((m) => !m.builtin)),
+    [modules],
+  );
+
   const activeModule = useMemo(() => {
-    if (!modules.length) return null;
-    return modules.find((m) => m.id === selectedId) ?? modules[0];
-  }, [modules, selectedId]);
+    if (!visibleModules.length) return null;
+    return visibleModules.find((m) => m.id === selectedId) ?? visibleModules[0];
+  }, [visibleModules, selectedId]);
 
   const missingRuntimes = useMemo(() => {
     if (!activeModule) return [];
@@ -67,9 +72,9 @@ export const ModulesPage: React.FC = () => {
         </Button>
       </header>
 
-      {modules.length > 1 && (
+      {visibleModules.length > 1 && (
         <div className="flex items-center gap-2 flex-wrap">
-          {modules.map((mod) => {
+          {visibleModules.map((mod) => {
             const isSelected = activeModule?.id === mod.id;
             return (
               <button
@@ -106,7 +111,9 @@ export const ModulesPage: React.FC = () => {
                 <Badge tone="neutral">
                   {NETWORK_SCOPE_LABEL[activeModule.network_scope]}
                 </Badge>
-                {activeModule.builtin && <Badge tone="accent">内置测试</Badge>}
+                {import.meta.env.DEV && activeModule.builtin && (
+                  <Badge tone="accent">内置测试</Badge>
+                )}
               </div>
               <p className="text-[12px] text-[var(--text-secondary)] mt-1">
                 {activeModule.description}
@@ -175,8 +182,21 @@ export const ModulesPage: React.FC = () => {
           )}
         </section>
       ) : (
-        <div className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center text-[13px] text-[var(--text-secondary)]">
-          当前未检测到可用模块。
+        <div className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 flex flex-col items-center gap-3 text-center">
+          <p className="text-[13px] font-medium text-[var(--text-primary)]">
+            尚未安装任何模块
+          </p>
+          <p className="text-[12px] text-[var(--text-secondary)]">
+            可前往「模块仓库」一键安装官方模块，或导入本地 .tgz / .zip 模块包。
+          </p>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => setActiveTab("registry")}
+          >
+            前往模块仓库
+            <ArrowRight size={13} strokeWidth={1.5} />
+          </Button>
         </div>
       )}
     </div>

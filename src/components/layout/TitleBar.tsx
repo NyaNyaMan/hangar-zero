@@ -2,6 +2,8 @@ import React from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Box, Copy, Minus, Square, X } from "lucide-react";
 
+import { useAppStore } from "../../stores/useAppStore";
+
 interface TitleBarProps {
   isMaximized: boolean;
   onMaximizedChange: (maximized: boolean) => void;
@@ -11,6 +13,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   isMaximized,
   onMaximizedChange,
 }) => {
+  const { appVersion } = useAppStore();
   const handleMinimize = async () => {
     try {
       await getCurrentWindow().minimize();
@@ -65,7 +68,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           Hangar Zero
         </span>
         <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] pointer-events-none">
-          v0.1.0
+          v{appVersion}
         </span>
       </div>
 

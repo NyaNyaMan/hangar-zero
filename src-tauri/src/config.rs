@@ -65,6 +65,10 @@ impl Default for ProxyConfig {
     }
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub theme: ThemeMode,
@@ -78,6 +82,8 @@ pub struct AppConfig {
     pub runtime_paths: HashMap<String, String>,
     #[serde(default)]
     pub github_mirror_prefix: Option<String>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -90,6 +96,7 @@ impl Default for AppConfig {
             max_concurrent_tasks: 2,
             runtime_paths: HashMap::new(),
             github_mirror_prefix: None,
+            auto_check_updates: true,
         }
     }
 }
@@ -99,6 +106,45 @@ pub struct ResolvedProxy {
     pub vars: Vec<(String, String)>,
     pub clear: bool,
     pub summary: String,
+}
+
+fn is_dev_test_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const MARKERS: &[&str] = &[
+        "mock",
+        "demo-tgz",
+        "mock-cache",
+        "fixture",
+        "127.0.0.1",
+        "localhost",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Cleans stale dev/test registry settings from `config.json` in release builds
+/// so users upgrading from a dev build always land cleanly on the official source.
+pub fn sanitize_release_config(cfg: &mut AppConfig) -> bool {
+    let mut changed = false;
+    match cfg.registry_mode {
+        RegistryMode::Custom => {
+            if is_dev_test_url(&cfg.registry_url) {
+                cfg.registry_mode = RegistryMode::Official;
+                cfg.registry_url.clear();
+                cfg.github_mirror_prefix = None;
+                changed = true;
+            }
+        }
+        RegistryMode::Official => {
+            if !cfg.registry_url.trim().is_empty() && is_dev_test_url(&cfg.registry_url) {
+                cfg.registry_url.clear();
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 pub fn load_or_init(paths: &AppPaths) -> AppResult<AppConfig> {
@@ -112,6 +158,10 @@ pub fn load_or_init(paths: &AppPaths) -> AppResult<AppConfig> {
     let mut cfg: AppConfig = serde_json::from_str(&raw)?;
     if cfg.max_concurrent_tasks == 0 {
         cfg.max_concurrent_tasks = 1;
+    }
+    #[cfg(not(debug_assertions))]
+    if sanitize_release_config(&mut cfg) {
+        let _ = save_atomic(paths, &cfg);
     }
     Ok(cfg)
 }
@@ -405,7 +455,42 @@ mod tests {
         }"#;
         let parsed: AppConfig = serde_json::from_str(legacy).expect("deserialize legacy");
         assert_eq!(parsed.registry_mode, RegistryMode::Official);
+        assert!(parsed.auto_check_updates);
         assert!(parsed.runtime_paths.is_empty());
         assert!(parsed.github_mirror_prefix.is_none());
+    }
+
+    #[test]
+    fn sanitize_release_config_cleans_mock_and_preserves_valid_custom() {
+        let mut mock_custom = AppConfig {
+            registry_mode: RegistryMode::Custom,
+            registry_url: "file:///C:/HangarZero/mock-cache/registry.json".to_string(),
+            github_mirror_prefix: Some("https://gh-proxy.com/".to_string()),
+            ..AppConfig::default()
+        };
+        assert!(sanitize_release_config(&mut mock_custom));
+        assert_eq!(mock_custom.registry_mode, RegistryMode::Official);
+        assert!(mock_custom.registry_url.is_empty());
+        assert!(mock_custom.github_mirror_prefix.is_none());
+
+        let mut valid_custom = AppConfig {
+            registry_mode: RegistryMode::Custom,
+            registry_url: "https://mirror.example.com/registry.json".to_string(),
+            ..AppConfig::default()
+        };
+        assert!(!sanitize_release_config(&mut valid_custom));
+        assert_eq!(valid_custom.registry_mode, RegistryMode::Custom);
+        assert_eq!(
+            valid_custom.registry_url,
+            "https://mirror.example.com/registry.json"
+        );
+
+        let mut stale_official = AppConfig {
+            registry_mode: RegistryMode::Official,
+            registry_url: "http://127.0.0.1:8080/mock-registry.json".to_string(),
+            ..AppConfig::default()
+        };
+        assert!(sanitize_release_config(&mut stale_official));
+        assert!(stale_official.registry_url.is_empty());
     }
 }

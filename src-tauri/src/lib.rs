@@ -4,6 +4,7 @@ pub mod config;
 pub mod constants;
 pub mod downloader;
 pub mod error;
+#[cfg(any(debug_assertions, test))]
 pub mod mock_worker;
 pub mod module;
 pub mod paths;
@@ -45,10 +46,13 @@ pub fn run() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::config::get_app_paths,
+            commands::config::get_app_version,
             commands::config::get_config,
             commands::config::save_config,
             commands::config::get_active_registry_source,
             commands::config::test_registry_connectivity,
+            commands::config::check_updates,
+            commands::config::download_and_install_app_update,
             commands::config::get_runtime_statuses,
             commands::config::set_runtime_path,
             commands::config::install_runtime,

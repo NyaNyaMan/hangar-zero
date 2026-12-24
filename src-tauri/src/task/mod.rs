@@ -3,7 +3,7 @@ pub mod runner;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +15,11 @@ use crate::archive::{extract_and_install_module, install_runtime_artifact_with_l
 use crate::config::{resolve_proxy_env, ProxyConfig, ResolvedProxy};
 use crate::downloader::{download_and_verify, expand_mirrors_with_prefixes, DownloadEvent};
 use crate::error::{AppError, AppResult};
+#[cfg(debug_assertions)]
 use crate::mock_worker::MOCK_WORKER_FLAG;
 use crate::module::{self, validate_relative_entry_command, ModuleManifest, BUILTIN_MOCK_MODULE_ID};
 use crate::paths::AppPaths;
-use crate::registry::RegistryRuntimePackage;
+use crate::registry::{RegistryAppPackage, RegistryRuntimePackage};
 use crate::runtime::RuntimeStatus;
 use crate::task::model::{
     now_iso, LogStream, TaskLogEntry, TaskLogEvent, TaskRecord, TaskStatus, WorkerMessage,
@@ -259,6 +260,43 @@ impl TaskManager {
                     expanded_mirrors,
                     pkg,
                 )
+                .await;
+        });
+
+        Ok(record)
+    }
+
+    pub async fn submit_app_update_task(
+        &self,
+        app: AppHandle,
+        proxy: ProxyConfig,
+        github_mirror_prefixes: Vec<String>,
+        version: String,
+        pkg: RegistryAppPackage,
+    ) -> AppResult<TaskRecord> {
+        let expanded_mirrors = expand_mirrors_with_prefixes(&pkg.mirrors, &github_mirror_prefixes);
+        let proxy_summary = resolve_proxy_env(&proxy).summary;
+        let task_id = format!("task-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let title = format!("更新 Hangar Zero 至 v{version}");
+        let record = self
+            .enqueue_record(
+                &app,
+                task_id.clone(),
+                "app-updater".to_string(),
+                "宿主应用更新".to_string(),
+                title,
+                json!({ "version": version, "mirrors": expanded_mirrors }),
+                format!(
+                    "queued app update v{version} ({} mirror(s), proxy: {proxy_summary})",
+                    expanded_mirrors.len()
+                ),
+            )
+            .await;
+
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager
+                .execute_app_update_task(app, task_id, proxy, version, expanded_mirrors, pkg)
                 .await;
         });
 
@@ -989,6 +1027,310 @@ impl TaskManager {
         drop(permit);
     }
 
+    async fn execute_app_update_task(
+        &self,
+        app: AppHandle,
+        task_id: String,
+        proxy: ProxyConfig,
+        version: String,
+        mirrors: Vec<String>,
+        pkg: RegistryAppPackage,
+    ) {
+        let permit = match self.semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return,
+        };
+
+        if self.cancelled_ids.lock().await.remove(&task_id) {
+            drop(permit);
+            return;
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.cancel_handles
+            .lock()
+            .await
+            .insert(task_id.clone(), CancelHandle::Watch(cancel_tx));
+
+        let started_snap = {
+            let mut store = self.store.write().await;
+            store.records.get_mut(&task_id).and_then(|rec| {
+                if rec.status == TaskStatus::Cancelled {
+                    None
+                } else {
+                    rec.status = TaskStatus::Running;
+                    rec.stage = "downloading".to_string();
+                    rec.message = format!("准备下载 Hangar Zero v{version} 安装包");
+                    rec.started_at = Some(now_iso());
+                    Some(rec.snapshot())
+                }
+            })
+        };
+
+        let Some(snap) = started_snap else {
+            self.cancel_handles.lock().await.remove(&task_id);
+            drop(permit);
+            return;
+        };
+        let _ = app.emit(EVENT_TASK_UPDATED, snap);
+
+        let update_dir = std::env::temp_dir().join("hangar-zero-updates");
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
+        let store_cb = self.store.clone();
+        let app_cb = app.clone();
+        let task_id_cb = task_id.clone();
+        let ev_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    DownloadEvent::Attempt { index, total, url } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::System,
+                            format!("命中镜像 [{index}/{total}]: {url}"),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Response {
+                        url: _,
+                        status,
+                        content_length,
+                        content_type,
+                        accept_ranges,
+                        resumed_from,
+                    } => {
+                        let resume_tag = if resumed_from > 0 {
+                            format!(" | 续传起点: {resumed_from} bytes")
+                        } else {
+                            String::new()
+                        };
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::System,
+                            format!(
+                                "响应头: HTTP {status} | Content-Length: {} | Content-Type: {} | Accept-Ranges: {}{resume_tag}",
+                                format_byte_len(content_length),
+                                content_type.as_deref().unwrap_or("未知"),
+                                if accept_ranges { "bytes" } else { "no" },
+                            ),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Retry {
+                        url,
+                        attempt,
+                        max_retries,
+                        downloaded_bytes,
+                        total_bytes,
+                        use_range,
+                        reason,
+                    } => {
+                        let mode = if use_range {
+                            "Range 断点续传"
+                        } else {
+                            "重新下载"
+                        };
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stderr,
+                            format!(
+                                "镜像读取中断 ({url})，准备第 {attempt}/{max_retries} 次重试（{mode}，已下载 {downloaded_bytes}/{} bytes）: {reason}",
+                                total_bytes
+                                    .map(|t| t.to_string())
+                                    .unwrap_or_else(|| "未知".to_string()),
+                            ),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Progress {
+                        downloaded_bytes,
+                        total_bytes,
+                        percent,
+                    } => {
+                        let msg = match total_bytes {
+                            Some(total) => format!(
+                                "已下载 {:.1} / {:.1} MB",
+                                downloaded_bytes as f64 / 1_048_576.0,
+                                total as f64 / 1_048_576.0
+                            ),
+                            None => format!(
+                                "已下载 {:.1} MB",
+                                downloaded_bytes as f64 / 1_048_576.0
+                            ),
+                        };
+                        let snap = {
+                            let mut guard = store_cb.write().await;
+                            guard.records.get_mut(&task_id_cb).map(|rec| {
+                                rec.progress = (percent * 0.95).clamp(0.0, 95.0);
+                                rec.stage = "downloading".to_string();
+                                rec.message = msg;
+                                rec.snapshot()
+                            })
+                        };
+                        if let Some(snap) = snap {
+                            let _ = app_cb.emit(EVENT_TASK_UPDATED, snap);
+                        }
+                    }
+                    DownloadEvent::Fallback { url, reason } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stderr,
+                            format!("镜像失败 ({url}): {reason}，切换下一源"),
+                        )
+                        .await;
+                    }
+                    DownloadEvent::Verified { url, sha256, bytes } => {
+                        append_log_and_emit(
+                            &store_cb,
+                            &app_cb,
+                            &task_id_cb,
+                            LogStream::Stdout,
+                            format!("SHA-256 验真通过 ({bytes} bytes): {sha256} ({url})"),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+
+        let download_res = download_and_verify(
+            &mirrors,
+            &pkg.sha256,
+            &update_dir,
+            &proxy,
+            Some(cancel_rx),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
+
+        let tmp_path = match download_res {
+            Ok(p) => p,
+            Err(err) => {
+                self.cancel_handles.lock().await.remove(&task_id);
+                let cancelled = self.cancelled_ids.lock().await.remove(&task_id)
+                    || matches!(&err, AppError::Conflict(_));
+                let snap = {
+                    let mut store = self.store.write().await;
+                    store.records.get_mut(&task_id).map(|rec| {
+                        rec.finished_at = Some(now_iso());
+                        if cancelled {
+                            rec.status = TaskStatus::Cancelled;
+                            rec.stage = "cancelled".to_string();
+                            rec.message = "更新下载已取消".to_string();
+                        } else {
+                            rec.status = TaskStatus::Failed;
+                            rec.stage = "failed".to_string();
+                            rec.message = err.to_string();
+                            rec.error = Some(err.to_string());
+                        }
+                        rec.snapshot()
+                    })
+                };
+                if let Some(snap) = snap {
+                    let _ = app.emit(EVENT_TASK_UPDATED, snap);
+                }
+                append_log_and_emit(
+                    &self.store,
+                    &app,
+                    &task_id,
+                    if cancelled { LogStream::System } else { LogStream::Stderr },
+                    err.to_string(),
+                )
+                .await;
+                drop(permit);
+                return;
+            }
+        };
+
+        let installer_name = resolve_installer_filename(&pkg, &mirrors, &version);
+        let installer_path = update_dir.join(&installer_name);
+        if installer_path.exists() {
+            let _ = fs::remove_file(&installer_path);
+        }
+        let rename_res = fs::rename(&tmp_path, &installer_path).or_else(|_| {
+            fs::copy(&tmp_path, &installer_path).map(|_| {
+                let _ = fs::remove_file(&tmp_path);
+            })
+        });
+
+        self.cancel_handles.lock().await.remove(&task_id);
+        self.cancelled_ids.lock().await.remove(&task_id);
+
+        if let Err(err) = rename_res {
+            let _ = fs::remove_file(&tmp_path);
+            let msg = format!("写入更新安装包失败: {err}");
+            let snap = {
+                let mut store = self.store.write().await;
+                store.records.get_mut(&task_id).map(|rec| {
+                    rec.finished_at = Some(now_iso());
+                    rec.status = TaskStatus::Failed;
+                    rec.stage = "failed".to_string();
+                    rec.message = msg.clone();
+                    rec.error = Some(msg.clone());
+                    rec.snapshot()
+                })
+            };
+            if let Some(snap) = snap {
+                let _ = app.emit(EVENT_TASK_UPDATED, snap);
+            }
+            append_log_and_emit(&self.store, &app, &task_id, LogStream::Stderr, msg).await;
+            drop(permit);
+            return;
+        }
+
+        let launch_res = launch_installer_detached(&installer_path);
+        let (final_snap, log_stream, log_line, should_exit) = {
+            let mut store = self.store.write().await;
+            let Some(rec) = store.records.get_mut(&task_id) else {
+                drop(permit);
+                return;
+            };
+            rec.finished_at = Some(now_iso());
+            match launch_res {
+                Ok(()) => {
+                    let path_str = installer_path.to_string_lossy().to_string();
+                    rec.status = TaskStatus::Completed;
+                    rec.progress = 100.0;
+                    rec.stage = "launching".to_string();
+                    rec.message = format!("已启动安装程序 v{version}，即将退出以完成升级");
+                    rec.output_path = Some(path_str.clone());
+                    (
+                        rec.snapshot(),
+                        LogStream::System,
+                        format!("安装包校验通过，已启动安装程序（{path_str}），即将平滑退出当前应用以完成升级"),
+                        true,
+                    )
+                }
+                Err(err) => {
+                    rec.status = TaskStatus::Failed;
+                    rec.stage = "failed".to_string();
+                    rec.message = err.to_string();
+                    rec.error = Some(err.to_string());
+                    (rec.snapshot(), LogStream::Stderr, err.to_string(), false)
+                }
+            }
+        };
+
+        let _ = app.emit(EVENT_TASK_UPDATED, final_snap);
+        append_log_and_emit(&self.store, &app, &task_id, log_stream, log_line).await;
+        drop(permit);
+
+        if should_exit {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            app.exit(0);
+        }
+    }
+
     async fn execute_process_task(
         &self,
         app: AppHandle,
@@ -1276,6 +1618,66 @@ async fn append_log_and_emit(
     );
 }
 
+fn resolve_installer_filename(
+    pkg: &RegistryAppPackage,
+    mirrors: &[String],
+    version: &str,
+) -> String {
+    if let Some(ref name) = pkg.filename {
+        let clean = Path::new(name)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let lower = clean.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".msi") {
+            return clean;
+        }
+    }
+    for url in mirrors {
+        let path_part = url.split(['?', '#']).next().unwrap_or(url);
+        if let Some(base) = path_part.rsplit('/').next() {
+            let lower = base.to_ascii_lowercase();
+            if lower.ends_with(".exe") || lower.ends_with(".msi") {
+                return base.to_string();
+            }
+        }
+    }
+    format!("Hangar-Zero-{version}-setup.exe")
+}
+
+fn launch_installer_detached(installer_path: &Path) -> AppResult<()> {
+    use std::process::{Command, Stdio};
+
+    let ext = installer_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut cmd = match ext.as_str() {
+        "exe" => Command::new(installer_path),
+        "msi" => {
+            let mut c = Command::new("msiexec");
+            c.arg("/i").arg(installer_path);
+            c
+        }
+        other => {
+            return Err(AppError::InvalidParams(format!(
+                "不支持的宿主安装包格式: .{other}（仅支持 .exe / .msi）"
+            )));
+        }
+    };
+
+    // Intentionally do NOT apply CREATE_NO_WINDOW so the installer wizard UI is visible.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("拉起安装程序失败: {e}")))?;
+
+    Ok(())
+}
+
 fn build_process_spec(
     task_id: &str,
     manifest: &ModuleManifest,
@@ -1284,81 +1686,88 @@ fn build_process_spec(
     runtimes: &[RuntimeStatus],
 ) -> AppResult<(ProcessSpec, String)> {
     if manifest.id == BUILTIN_MOCK_MODULE_ID {
-        let label = params
-            .get("task_label")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("链路自检任务")
-            .to_string();
+        #[cfg(debug_assertions)]
+        {
+            let label = params
+                .get("task_label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("链路自检任务")
+                .to_string();
 
-        let steps = params
-            .get("steps")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(20.0)
-            .round() as i64;
-        if !(5..=100).contains(&steps) {
-            return Err(AppError::InvalidParams("模拟步数必须在 5 到 100 之间".to_string()));
-        }
+            let steps = params
+                .get("steps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(20.0)
+                .round() as i64;
+            if !(5..=100).contains(&steps) {
+                return Err(AppError::InvalidParams("模拟步数必须在 5 到 100 之间".to_string()));
+            }
 
-        let interval_ms = params
-            .get("interval_ms")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(250.0)
-            .round() as i64;
-        if !(50..=2000).contains(&interval_ms) {
-            return Err(AppError::InvalidParams(
-                "步进间隔必须在 50ms 到 2000ms 之间".to_string(),
+            let interval_ms = params
+                .get("interval_ms")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(250.0)
+                .round() as i64;
+            if !(50..=2000).contains(&interval_ms) {
+                return Err(AppError::InvalidParams(
+                    "步进间隔必须在 50ms 到 2000ms 之间".to_string(),
+                ));
+            }
+
+            let scenario = params
+                .get("scenario")
+                .and_then(|v| v.as_str())
+                .unwrap_or("normal")
+                .to_string();
+
+            let sample_path = params
+                .get("sample_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let echo_proxy = params
+                .get("echo_proxy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let program = std::env::current_exe()
+                .map_err(|e| AppError::Internal(format!("无法定位当前可执行文件: {e}")))?;
+
+            let args = vec![
+                MOCK_WORKER_FLAG.to_string(),
+                "--label".to_string(),
+                label.clone(),
+                "--steps".to_string(),
+                steps.to_string(),
+                "--interval-ms".to_string(),
+                interval_ms.to_string(),
+                "--scenario".to_string(),
+                scenario,
+                "--sample-path".to_string(),
+                sample_path,
+                "--echo-proxy".to_string(),
+                echo_proxy.to_string(),
+            ];
+
+            return Ok((
+                ProcessSpec {
+                    program,
+                    args,
+                    proxy,
+                    cwd: None,
+                    extra_env: Vec::new(),
+                    cleanup_files: Vec::new(),
+                },
+                label,
             ));
         }
-
-        let scenario = params
-            .get("scenario")
-            .and_then(|v| v.as_str())
-            .unwrap_or("normal")
-            .to_string();
-
-        let sample_path = params
-            .get("sample_path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let echo_proxy = params
-            .get("echo_proxy")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-
-        let program = std::env::current_exe()
-            .map_err(|e| AppError::Internal(format!("无法定位当前可执行文件: {e}")))?;
-
-        let args = vec![
-            MOCK_WORKER_FLAG.to_string(),
-            "--label".to_string(),
-            label.clone(),
-            "--steps".to_string(),
-            steps.to_string(),
-            "--interval-ms".to_string(),
-            interval_ms.to_string(),
-            "--scenario".to_string(),
-            scenario,
-            "--sample-path".to_string(),
-            sample_path,
-            "--echo-proxy".to_string(),
-            echo_proxy.to_string(),
-        ];
-
-        return Ok((
-            ProcessSpec {
-                program,
-                args,
-                proxy,
-                cwd: None,
-                extra_env: Vec::new(),
-                cleanup_files: Vec::new(),
-            },
-            label,
-        ));
+        #[cfg(not(debug_assertions))]
+        {
+            return Err(AppError::ModuleNotFound(manifest.id.clone()));
+        }
     }
 
     // External module execution

@@ -6,7 +6,7 @@ use crate::archive::install_runtime_artifact;
 use crate::config::{self, AppConfig};
 use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
-use crate::registry::{self, RegistryProbeResult};
+use crate::registry::{self, RegistryProbeResult, UpdateCheckResult};
 use crate::runtime::{self, find_runtime_spec, RuntimeStatus};
 use crate::task::model::TaskRecord;
 use crate::task::EVENT_RUNTIMES_CHANGED;
@@ -15,6 +15,44 @@ use crate::AppState;
 #[tauri::command]
 pub fn get_app_paths(state: State<'_, AppState>) -> AppPaths {
     state.paths.clone()
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub async fn check_updates(state: State<'_, AppState>) -> AppResult<UpdateCheckResult> {
+    let cfg = state.config.read().await.clone();
+    let paths = state.paths.clone();
+    let runtimes = {
+        let manual = cfg.runtime_paths.clone();
+        let p = paths.clone();
+        tokio::task::spawn_blocking(move || runtime::inspect_runtimes(&p, &manual))
+            .await
+            .map_err(|e| AppError::Internal(format!("探测运行环境失败: {e}")))?
+    };
+
+    let (result, probe) = registry::check_all_updates(&paths, &cfg, &runtimes).await?;
+    let mut guard = state.active_registry_source.write().await;
+    *guard = Some(probe);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn download_and_install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<TaskRecord> {
+    let cfg = state.config.read().await.clone();
+    let (latest_version, pkg, effective_prefixes) =
+        registry::fetch_app_update_package(&cfg).await?;
+
+    state
+        .task_manager
+        .submit_app_update_task(app, cfg.proxy, effective_prefixes, latest_version, pkg)
+        .await
 }
 
 #[tauri::command]

@@ -16,6 +16,8 @@ import { useAppStore } from "../stores/useAppStore";
 import type { RegistryResponse, RegistrySourceMode } from "../types/registry";
 import { useTaskStore } from "../stores/useTaskStore";
 
+const IS_DEV = import.meta.env.DEV;
+
 export const RegistryPage: React.FC = () => {
   const {
     paths,
@@ -167,29 +169,31 @@ export const RegistryPage: React.FC = () => {
 
       <section className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="inline-flex rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5 shrink-0">
-            {[
-              { mode: "auto" as RegistrySourceMode, label: "默认索引" },
-              { mode: "mock" as RegistrySourceMode, label: "本地测试源" },
-            ].map((opt) => {
-              const active = sourceMode === opt.mode;
-              return (
-                <button
-                  key={opt.mode}
-                  type="button"
-                  onClick={() => setSourceMode(opt.mode)}
-                  className={[
-                    "h-6 px-2.5 rounded-[3px] text-[12px] transition-colors duration-100 cursor-pointer",
-                    active
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium border border-[var(--border-subtle)]"
-                      : "text-[var(--text-secondary)] border border-transparent hover:text-[var(--text-primary)]",
-                  ].join(" ")}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          {IS_DEV && (
+            <div className="inline-flex rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5 shrink-0">
+              {[
+                { mode: "auto" as RegistrySourceMode, label: "默认索引" },
+                { mode: "mock" as RegistrySourceMode, label: "本地测试源" },
+              ].map((opt) => {
+                const active = sourceMode === opt.mode;
+                return (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    onClick={() => setSourceMode(opt.mode)}
+                    className={[
+                      "h-6 px-2.5 rounded-[3px] text-[12px] transition-colors duration-100 cursor-pointer",
+                      active
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium border border-[var(--border-subtle)]"
+                        : "text-[var(--text-secondary)] border border-transparent hover:text-[var(--text-primary)]",
+                    ].join(" ")}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <span className="text-[12px] text-[var(--text-secondary)] truncate inline-flex items-center gap-2">
             {registry?.active_source_name && (
               <Badge tone={registry.fallback_used ? "warning" : "neutral"}>

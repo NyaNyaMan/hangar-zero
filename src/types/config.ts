@@ -17,6 +17,7 @@ export interface AppConfig {
   max_concurrent_tasks: number;
   runtime_paths: Record<string, string>;
   github_mirror_prefix: string | null;
+  auto_check_updates: boolean;
 }
 
 export interface AppPaths {

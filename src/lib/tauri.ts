@@ -9,18 +9,23 @@ import type {
   RegistryProbeResult,
   RegistryResponse,
   RegistrySourceMode,
+  UpdateCheckResult,
 } from "../types/registry";
 import type { RuntimeStatus } from "../types/runtime";
 import type { TaskLogEvent, TaskRecord, TaskUpdatedEvent } from "../types/task";
 
 export const api = {
   getAppPaths: () => invoke<AppPaths>("get_app_paths"),
+  getAppVersion: () => invoke<string>("get_app_version"),
   getConfig: () => invoke<AppConfig>("get_config"),
   saveConfig: (config: AppConfig) => invoke<AppConfig>("save_config", { config }),
   getActiveRegistrySource: () =>
     invoke<RegistryProbeResult | null>("get_active_registry_source"),
   testRegistryConnectivity: () =>
     invoke<RegistryProbeResult>("test_registry_connectivity"),
+  checkUpdates: () => invoke<UpdateCheckResult>("check_updates"),
+  downloadAndInstallAppUpdate: () =>
+    invoke<TaskRecord>("download_and_install_app_update"),
   getRuntimeStatuses: () => invoke<RuntimeStatus[]>("get_runtime_statuses"),
   setRuntimePath: (runtimeId: string, path: string | null) =>
     invoke<RuntimeStatus[]>("set_runtime_path", { runtimeId, path }),

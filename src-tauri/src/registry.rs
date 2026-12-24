@@ -1,14 +1,18 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(debug_assertions, test))]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use tar::Archive;
 
-use crate::archive::{create_demo_tgz, RuntimeArchiveType};
+#[cfg(any(debug_assertions, test))]
+use crate::archive::create_demo_tgz;
+use crate::archive::RuntimeArchiveType;
 use crate::config::{AppConfig, RegistryMode};
 use crate::constants::{
     official_registry_sources, OfficialRegistrySource, OfficialSourceKind,
@@ -74,15 +78,74 @@ pub struct RegistryModule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryAppPackage {
+    pub mirrors: Vec<String>,
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryAppRelease {
+    pub latest_version: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(rename = "win-x64", alias = "win_x64", default)]
+    pub win_x64: Option<RegistryAppPackage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryIndex {
     pub schema_version: u32,
     pub updated_at: String,
     #[serde(default)]
     pub github_mirror_prefixes: Vec<String>,
     #[serde(default)]
+    pub app: Option<RegistryAppRelease>,
+    #[serde(default)]
     pub runtimes: HashMap<String, RegistryRuntime>,
     #[serde(default)]
     pub modules: Vec<RegistryModule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    pub published_at: Option<String>,
+    pub notes: Option<String>,
+    pub package: Option<RegistryAppPackage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleUpdateInfo {
+    pub id: String,
+    pub name: String,
+    pub current_version: String,
+    pub latest_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeUpdateInfo {
+    pub id: String,
+    pub name: String,
+    pub current_version: Option<String>,
+    pub latest_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub checked_at: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub app: AppUpdateInfo,
+    pub module_updates: Vec<ModuleUpdateInfo>,
+    pub runtime_updates: Vec<RuntimeUpdateInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,7 +447,7 @@ pub async fn test_registry_connectivity(config: &AppConfig) -> RegistryProbeResu
                 source_id: "unreachable".to_string(),
                 source_name: "暂无可用节点".to_string(),
                 latency_ms: None,
-                message: "所有内置官方节点均未连通（如仓库尚未正式发布，可在模块仓库使用本地测试源或导入本地包）".to_string(),
+                message: "所有内置官方节点均未连通，请检查网络或代理设置，或使用「导入本地包」离线安装".to_string(),
                 attempts,
             },
         },
@@ -403,6 +466,7 @@ pub async fn test_registry_connectivity(config: &AppConfig) -> RegistryProbeResu
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 pub fn ensure_local_mock_fixture(paths: &AppPaths) -> AppResult<(PathBuf, String, u64)> {
     let cache_dir = paths.root_dir.join("mock-cache");
     let tgz_path = cache_dir.join("demo-tgz-echo-0.1.0.tgz");
@@ -410,6 +474,7 @@ pub fn ensure_local_mock_fixture(paths: &AppPaths) -> AppResult<(PathBuf, String
     Ok((tgz_path, sha256, size_bytes))
 }
 
+#[cfg(any(debug_assertions, test))]
 pub fn build_local_mock_registry(paths: &AppPaths) -> AppResult<RegistryIndex> {
     let (tgz_path, sha256, size_bytes) = ensure_local_mock_fixture(paths)?;
     let file_url = reqwest::Url::from_file_path(&tgz_path)
@@ -431,6 +496,7 @@ pub fn build_local_mock_registry(paths: &AppPaths) -> AppResult<RegistryIndex> {
         schema_version: 1,
         updated_at: "2026-12-24T00:00:00Z".to_string(),
         github_mirror_prefixes: Vec::new(),
+        app: None,
         runtimes: HashMap::new(),
         modules: vec![
             RegistryModule {
@@ -475,6 +541,205 @@ pub fn build_local_mock_registry(paths: &AppPaths) -> AppResult<RegistryIndex> {
             },
         ],
     })
+}
+
+pub fn extract_version_tuple(raw: &str) -> Option<Vec<u64>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            let mut has_dot = false;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_digit() {
+                    end += 1;
+                } else if b == b'.' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit() {
+                    has_dot = true;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if has_dot {
+                let token = &raw[start..end];
+                let nums: Vec<u64> = token
+                    .split('.')
+                    .filter_map(|p| p.parse::<u64>().ok())
+                    .collect();
+                if nums.len() >= 2 {
+                    return Some(nums);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn is_version_newer(latest: &str, current: &str) -> bool {
+    let l_trim = latest.trim().trim_start_matches(['v', 'V']);
+    let c_trim = current.trim().trim_start_matches(['v', 'V']);
+
+    if let (Ok(lv), Ok(cv)) = (semver::Version::parse(l_trim), semver::Version::parse(c_trim)) {
+        return lv > cv;
+    }
+
+    let (Some(mut lt), Some(mut ct)) = (extract_version_tuple(latest), extract_version_tuple(current))
+    else {
+        return false;
+    };
+
+    while lt.len() > 2 && lt.last() == Some(&0) {
+        lt.pop();
+    }
+    while ct.len() > 2 && ct.last() == Some(&0) {
+        ct.pop();
+    }
+
+    let max_len = lt.len().max(ct.len());
+    for idx in 0..max_len {
+        let l = lt.get(idx).copied().unwrap_or(0);
+        let c = ct.get(idx).copied().unwrap_or(0);
+        if l != c {
+            return l > c;
+        }
+    }
+    false
+}
+
+pub async fn check_all_updates(
+    paths: &AppPaths,
+    config: &AppConfig,
+    runtimes: &[RuntimeStatus],
+) -> AppResult<(UpdateCheckResult, RegistryProbeResult)> {
+    let (index, probe) = match config.registry_mode {
+        RegistryMode::Official => match resolve_official_index(config).await {
+            Ok(pair) => pair,
+            Err(attempts) => {
+                return Err(AppError::Network(format!(
+                    "所有官方索引节点均暂不可达：{}",
+                    attempts.join(" | ")
+                )));
+            }
+        },
+        RegistryMode::Custom => resolve_custom_index(config).await?,
+    };
+
+    let current_app_ver = env!("CARGO_PKG_VERSION").to_string();
+    let app_info = match index.app {
+        Some(ref rel) => {
+            let has_update = is_version_newer(&rel.latest_version, &current_app_ver);
+            AppUpdateInfo {
+                current_version: current_app_ver,
+                latest_version: Some(rel.latest_version.clone()),
+                has_update,
+                published_at: rel.published_at.clone(),
+                notes: rel.notes.clone(),
+                package: if has_update { rel.win_x64.clone() } else { None },
+            }
+        }
+        None => AppUpdateInfo {
+            current_version: current_app_ver,
+            latest_version: None,
+            has_update: false,
+            published_at: None,
+            notes: None,
+            package: None,
+        },
+    };
+
+    let installed_modules: HashMap<String, String> = list_installed_modules(paths)
+        .into_iter()
+        .filter(|m| !m.builtin)
+        .map(|m| (m.id, m.version))
+        .collect();
+
+    let mut module_updates = Vec::new();
+    for m in &index.modules {
+        if let Some(inst_ver) = installed_modules.get(&m.id) {
+            if is_version_newer(&m.version, inst_ver) {
+                module_updates.push(ModuleUpdateInfo {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    current_version: inst_ver.clone(),
+                    latest_version: m.version.clone(),
+                });
+            }
+        }
+    }
+
+    let mut runtime_updates = Vec::new();
+    for rt in runtimes {
+        if !rt.installed {
+            continue;
+        }
+        if let Some(remote) = index.runtimes.get(&rt.id) {
+            if let Some(ref local_ver) = rt.version {
+                if is_version_newer(&remote.version, local_ver) {
+                    runtime_updates.push(RuntimeUpdateInfo {
+                        id: rt.id.clone(),
+                        name: rt.name.clone(),
+                        current_version: Some(local_ver.clone()),
+                        latest_version: remote.version.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok((
+        UpdateCheckResult {
+            checked_at: crate::task::model::now_iso(),
+            source_id: probe.source_id.clone(),
+            source_name: probe.source_name.clone(),
+            app: app_info,
+            module_updates,
+            runtime_updates,
+        },
+        probe,
+    ))
+}
+
+pub async fn fetch_app_update_package(
+    config: &AppConfig,
+) -> AppResult<(String, RegistryAppPackage, Vec<String>)> {
+    let index = match config.registry_mode {
+        RegistryMode::Official => match resolve_official_index(config).await {
+            Ok((idx, _probe)) => idx,
+            Err(attempts) => {
+                return Err(AppError::Network(format!(
+                    "所有官方索引源均暂不可用：{}",
+                    attempts.join(" | ")
+                )));
+            }
+        },
+        RegistryMode::Custom => resolve_custom_index(config).await?.0,
+    };
+
+    let rel = index.app.ok_or_else(|| {
+        AppError::InvalidParams("当前索引尚未发布宿主应用更新信息".to_string())
+    })?;
+    let current = env!("CARGO_PKG_VERSION");
+    if !is_version_newer(&rel.latest_version, current) {
+        return Err(AppError::InvalidParams(format!(
+            "当前已是最新版本（v{current}）"
+        )));
+    }
+    let pkg = rel.win_x64.ok_or_else(|| {
+        AppError::InvalidParams("新版宿主暂未提供 win-x64 安装包".to_string())
+    })?;
+    if pkg.mirrors.is_empty() || pkg.sha256.trim().is_empty() {
+        return Err(AppError::InvalidParams(
+            "新版宿主安装包缺少 mirrors 或 sha256 校验信息".to_string(),
+        ));
+    }
+
+    let prefixes = effective_github_prefixes(config, &index.github_mirror_prefixes);
+    Ok((rel.latest_version, pkg, prefixes))
 }
 
 pub async fn fetch_runtime_package(
@@ -523,16 +788,24 @@ pub async fn fetch_registry(
 ) -> AppResult<(RegistryResponse, Option<RegistryProbeResult>)> {
     let (index, source_mode_out, source_label, active_source_id, active_source_name, fallback_used, probe_opt) =
         if source_mode == "mock" {
-            let parsed = build_local_mock_registry(paths)?;
-            (
-                parsed,
-                "mock".to_string(),
-                "内置本地测试源（含可安装模拟 .tgz 包）".to_string(),
-                "local_mock".to_string(),
-                "本地测试源".to_string(),
-                false,
-                None,
-            )
+            #[cfg(debug_assertions)]
+            {
+                let parsed = build_local_mock_registry(paths)?;
+                (
+                    parsed,
+                    "mock".to_string(),
+                    "内置本地测试源（含可安装模拟 .tgz 包）".to_string(),
+                    "local_mock".to_string(),
+                    "本地测试源".to_string(),
+                    false,
+                    None,
+                )
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = paths;
+                return Err(AppError::InvalidParams("正式版不支持本地测试源".to_string()));
+            }
         } else if config.registry_mode == RegistryMode::Custom {
             let (parsed, probe) = resolve_custom_index(config).await?;
             (
@@ -558,26 +831,36 @@ pub async fn fetch_registry(
                         Some(probe),
                     )
                 }
-                Err(_attempts) => {
-                    let parsed = build_local_mock_registry(paths)?;
-                    let probe = RegistryProbeResult {
-                        ok: false,
-                        mode: RegistryMode::Official,
-                        source_id: "local_fallback".to_string(),
-                        source_name: "本地开发回退".to_string(),
-                        latency_ms: None,
-                        message: "官方节点暂不可达，已自动回退至本地内置示例索引".to_string(),
-                        attempts: _attempts,
-                    };
-                    (
-                        parsed,
-                        "auto".to_string(),
-                        "官方源暂不可达，已回退本地示例索引".to_string(),
-                        "local_fallback".to_string(),
-                        "本地开发回退".to_string(),
-                        true,
-                        Some(probe),
-                    )
+                Err(attempts) => {
+                    #[cfg(debug_assertions)]
+                    {
+                        let parsed = build_local_mock_registry(paths)?;
+                        let probe = RegistryProbeResult {
+                            ok: false,
+                            mode: RegistryMode::Official,
+                            source_id: "local_fallback".to_string(),
+                            source_name: "本地开发回退".to_string(),
+                            latency_ms: None,
+                            message: "官方节点暂不可达，已自动回退至本地内置示例索引".to_string(),
+                            attempts,
+                        };
+                        (
+                            parsed,
+                            "auto".to_string(),
+                            "官方源暂不可达，已回退本地示例索引".to_string(),
+                            "local_fallback".to_string(),
+                            "本地开发回退".to_string(),
+                            true,
+                            Some(probe),
+                        )
+                    }
+                    #[cfg(not(debug_assertions))]
+                    {
+                        return Err(AppError::Network(format!(
+                            "所有内置官方节点均暂不可达，请检查网络或代理设置。尝试详情：{}",
+                            attempts.join(" | ")
+                        )));
+                    }
                 }
             }
         };
@@ -752,5 +1035,44 @@ mod tests {
         assert_eq!(probe.source_id, "npmmirror");
         assert_eq!(probe.source_name, "npmmirror");
         assert_eq!(probe.attempts.len(), 2);
+    }
+
+    #[test]
+    fn registry_index_app_field_is_optional_and_backward_compatible() {
+        let without_app = r#"{"schema_version":1,"updated_at":"2026-12-24T00:00:00Z","modules":[]}"#;
+        let parsed: RegistryIndex = serde_json::from_str(without_app).expect("legacy index");
+        assert!(parsed.app.is_none());
+
+        let with_app_underscore = r#"{
+            "schema_version": 1,
+            "updated_at": "2026-12-24T00:00:00Z",
+            "app": {
+                "latest_version": "0.2.0",
+                "published_at": "2026-12-25T00:00:00Z",
+                "notes": "修复若干问题",
+                "win_x64": {
+                    "mirrors": ["https://github.com/NyaNyaMan/hangar-zero/releases/download/v0.2.0/Hangar-Zero_0.2.0_x64-setup.exe"],
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size_bytes": 3800000
+                }
+            },
+            "modules": []
+        }"#;
+        let parsed_app: RegistryIndex =
+            serde_json::from_str(with_app_underscore).expect("index with app");
+        let app = parsed_app.app.expect("app present");
+        assert_eq!(app.latest_version, "0.2.0");
+        assert!(app.win_x64.is_some());
+    }
+
+    #[test]
+    fn version_comparison_handles_semver_ffmpeg_and_calver() {
+        assert!(is_version_newer("0.2.0", "0.1.0"));
+        assert!(!is_version_newer("0.1.0", "0.1.0"));
+        assert!(is_version_newer("9.2", "ffmpeg version 9.1-essentials_build"));
+        assert!(!is_version_newer("9.1", "ffmpeg version 9.1.0-essentials_build"));
+        assert!(is_version_newer("2026.12.12", "2026.03.05"));
+        assert!(!is_version_newer("2.9.10", "deno 2.9.10 (stable, release, x86_64-pc-windows-msvc)"));
+        assert!(is_version_newer("2.9.11", "deno 2.9.10 (stable, release)"));
     }
 }
